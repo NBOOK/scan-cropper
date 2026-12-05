@@ -97,6 +97,68 @@ def test_scanner_adapter_recovers_hidden_edge_and_is_optional(tmp_path,monkeypat
     gui.CropperWindow().close()
 
 
+def test_auto_crop_keeps_failed_page_for_manual_adjustment(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(gui.CropperWindow, '_persist_color_profiles', lambda self: True)
+    paths = [tmp_path / f'{i:03}.png' for i in range(1, 5)]
+    good = [paths[0], paths[2], paths[3]]
+    for path in good:
+        Image.fromarray(synthetic()).save(path)
+    bad = paths[1]
+    Image.new('L', (900, 1100), 35).save(bad)
+    unreadable = tmp_path / '005.png'
+    unreadable.write_bytes(b'not an image')
+
+    window = gui.CropperWindow()
+
+    def analyze(selection):
+        worker = gui.AutoCropWorker(
+            selection, None, None, 'alternate-left', (0, 0, 0, 0), 'balanced', None
+        )
+        errors = []
+        worker.signals.error.connect(errors.append)
+        worker.signals.finished.connect(window.smart_finished)
+        window.smart_is_new = True
+        window.smart_worker = worker
+        worker.run()
+        assert not errors
+
+    try:
+        analyze(paths + [unreadable])
+        assert '1 页需手动调整' in window.status_label.text()
+        assert f'1 页无法读取（{unreadable.name}）' in window.status_label.text()
+        assert [item.path for item in window.detections] == paths
+        assert [window.raw_smart_pages[p].name for p in paths] == [p.name for p in paths]
+        assert [window.smart_plans[p].inner for p in good] == ['left', 'left', 'right']
+        assert window.smart_manual_pages == window.inferred_paths == {bad}
+        assert window.preview_path == bad
+        assert window.full_preview_thread_pool.waitForDone(5000)
+        app.processEvents()
+        assert window.displayed_preview[0] == bad
+        assert '需确认' in window.page_label.text()
+        original_x = window.current_geometry()[2][1][0]
+        window.offset_x_spin.setValue(12)
+        assert window.current_geometry()[2][1][0] == original_x + 12
+
+        # Rescanned, the failed page rejoins the batch in its own slot.
+        Image.fromarray(synthetic()).save(bad)
+        monkeypatch.setattr(window.thread_pool, 'start', lambda job: job.run())
+        window.reanalyze_current_page()
+        assert bad not in window.smart_manual_pages | window.inferred_paths
+        assert window.smart_plans[bad].inner == 'right'
+        Image.new('L', (900, 1100), 35).save(bad)
+
+        analyze([bad])
+        assert [item.path for item in window.detections] == [bad]
+        assert window.preview_path == bad
+        assert '1 页需手动调整' in window.status_label.text()
+        saved_plans = dict(window.smart_plans)
+        analyze([unreadable])
+        assert window.smart_plans == saved_plans
+        assert '没有可更新的页面' in window.status_label.text()
+    finally:
+        window.close()
+
+
 # --- Output pixels -----------------------------------------------------------
 
 def test_export_rotation_maps_source_geometry():

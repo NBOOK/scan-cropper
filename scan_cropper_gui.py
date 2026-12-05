@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 import json
 import math
@@ -1317,10 +1317,12 @@ class DetectWorker(QRunnable):
             self.signals.error.emit(traceback.format_exc())
 
 
-def manual_cover_page(path):
+def manual_cover_page(path, *, verify_pixels=False):
     """Image extent only, not detected paper edges; excluded from all solving."""
     with Image.open(path) as source:
         width, height = source.size
+        if verify_pixels:
+            source.load()
     edges = {
         "left": [[0, height * i / 3] for i in range(4)],
         "right": [[width, height * i / 3] for i in range(4)],
@@ -1394,6 +1396,7 @@ class AutoCropWorker(QRunnable):
         auto_crop=True,
         auto_perspective=False,
         perspectives=None,
+        page_indices=None,
     ):
         super().__init__()
         self.paths, self.pages, self.size = paths, pages, size
@@ -1409,16 +1412,24 @@ class AutoCropWorker(QRunnable):
         self.auto_crop = auto_crop
         self.auto_perspective = auto_perspective
         self.perspectives = deepcopy(perspectives) if perspectives else {}
+        self.page_indices = page_indices
+        self.skipped_pages = {}
+        self.manual_fallbacks = set()
         self.raw_pages = []
         self.cancel = threading.Event()
         self.signals = WorkerSignals()
 
     def run(self):
         try:
-            body_paths = [p for p in self.paths if p not in self.excluded_paths]
-            # Alternation counts analyzed pages only: the chosen inner side is
-            # that of the first analyzed page, and excluded pages do not count.
-            body_indices = list(range(len(body_paths)))
+            paths = self.paths
+            body_paths = [p for p in paths if p not in self.excluded_paths]
+            # Explicit exclusions don't count. Failed scans keep their slot so
+            # an unreadable page doesn't flip the inner side of later pages.
+            body_indices = (
+                list(range(len(body_paths)))
+                if self.page_indices is None
+                else self.page_indices
+            )
             must_analyze = (
                 self.pages is None
                 or self.mode.startswith("bound-")
@@ -1436,28 +1447,39 @@ class AutoCropWorker(QRunnable):
                 ]
                 by_path = dict(zip(self.paths, pages))
             elif must_analyze:
-                if body_paths and self.mode.startswith("bound-"):
-                    body_pages = analyze_batch(
-                        body_paths,
-                        self.cache_dir,
-                        self.signals.progress.emit,
-                        self.cancel,
-                        bound_width=self.bound_width,
-                        bound_mode=self.mode,
-                        page_indices=body_indices,
-                    )
-                else:
-                    body_pages = (
-                        analyze_batch(
-                            body_paths,
-                            self.cache_dir,
-                            self.signals.progress.emit,
-                            self.cancel,
-                        )
-                        if body_paths
-                        else []
-                    )
+                body_pages = analyze_batch(
+                    body_paths,
+                    self.cache_dir,
+                    self.signals.progress.emit,
+                    self.cancel,
+                    bound_width=self.bound_width if self.mode.startswith("bound-") else None,
+                    bound_mode=self.mode,
+                    page_indices=body_indices,
+                    on_skip=self.skipped_pages.__setitem__,
+                )
+                if self.skipped_pages:
+                    body_indices = [
+                        i for p, i in zip(body_paths, body_indices)
+                        if p not in self.skipped_pages
+                    ]
+                    body_paths = [p for p in body_paths if p not in self.skipped_pages]
                 by_path = dict(zip(body_paths, body_pages))
+                if self.pages is None:
+                    for p in self.skipped_pages:
+                        if self.cancel.is_set():
+                            raise Cancelled()
+                        try:
+                            by_path[p] = manual_cover_page(p, verify_pixels=True)
+                        except (OSError, ValueError, Image.DecompressionBombError):
+                            continue
+                        self.manual_fallbacks.add(p)
+                paths = [
+                    p for p in paths
+                    if p not in self.skipped_pages or p in self.manual_fallbacks
+                ]
+                if not paths:
+                    self.signals.finished.emit((paths, [], self.size, []))
+                    return
                 by_path.update(
                     {
                         p: manual_cover_page(p)
@@ -1465,7 +1487,7 @@ class AutoCropWorker(QRunnable):
                         if p in self.excluded_paths
                     }
                 )
-                pages = [by_path[p] for p in self.paths]
+                pages = [by_path[p] for p in paths]
             else:
                 pages = self.pages
                 by_path = dict(zip(self.paths, pages))
@@ -1501,7 +1523,7 @@ class AutoCropWorker(QRunnable):
                 warped.append(warp_analysis(page, state))
             body_pages = warped
             by_path.update(dict(zip(body_paths, body_pages)))
-            pages = [by_path[p] for p in self.paths]
+            pages = [by_path[p] for p in paths]
             if not self.auto_crop:
                 size = self.size or (
                     (
@@ -1567,7 +1589,7 @@ class AutoCropWorker(QRunnable):
                 )
                 body_plans = []
             plans_by_path = dict(zip(body_paths, body_plans))
-            for path in self.paths:
+            for path in paths:
                 if path in self.excluded_paths:
                     if self.pages is None and self.auto_crop:
                         # Excluded pages do not shape the batch, but still get
@@ -1577,13 +1599,17 @@ class AutoCropWorker(QRunnable):
                         )
                     else:
                         plans_by_path[path] = centered_plan(by_path[path], size)
-            pages = [by_path[p] for p in self.paths]
+                elif path in self.manual_fallbacks:
+                    plans_by_path[path] = centered_plan(
+                        by_path[path], size, "纸边识别失败，请手动调整裁切框"
+                    )
+            pages = [by_path[p] for p in paths]
             self.raw_pages = [
                 by_path[p] if p in self.excluded_paths else raw
-                for p, raw in zip(self.paths, self.raw_pages)
+                for p, raw in zip(paths, self.raw_pages)
             ]
-            plans = [plans_by_path[p] for p in self.paths]
-            self.signals.finished.emit((self.paths, pages, size, plans))
+            plans = [plans_by_path[p] for p in paths]
+            self.signals.finished.emit((paths, pages, size, plans))
         except Cancelled:
             self.signals.finished.emit(None)
         except Exception:
@@ -3108,16 +3134,20 @@ class CropperWindow(QMainWindow):
             if getattr(sys, "frozen", False)
             else Path(__file__).parent
         )
-        excluded = item.path in self.smart_manual_pages
-        # Alternation counts analyzed pages only.
-        body_index = sum(
-            1 for d in self.detections[: self.current_index]
-            if d.path not in self.smart_manual_pages
+        # A page whose detection failed is a body page waiting for a rescan,
+        # not an excluded one: analyze it normally.
+        excluded = (
+            item.path in self.smart_manual_pages
+            and item.path not in self.inferred_paths
         )
+        mode = self.applied_inner_mode()
+        body_index = 0
+        if not excluded and "alternate-" in mode:
+            body_index = self.alternation_slot(item.path, mode)
         worker = ReanalyzePageWorker(
             item.path,
             body_index,
-            self.applied_inner_mode(),
+            mode,
             self.smart_paper_size,
             *self.applied_analysis_flags,
             base / ".scan-cropper-cache",
@@ -3133,6 +3163,25 @@ class CropperWindow(QMainWindow):
         self.status_label.setText(f"正在重新分析 {item.path.name}…")
         self.thread_pool.start(worker)
 
+    def alternation_slot(self, path, mode):
+        """0 when ``path`` takes the first page's inner side, 1 otherwise.
+
+        Read from the page's own plan when it has one; a page without a side
+        (detection failed) counts from the nearest page that has one, since
+        every page not excluded by the user keeps its slot."""
+        first_side = auto_inner_side(None, mode, 0)
+        user_excluded = self.smart_manual_pages - self.inferred_paths
+        slots = [d.path for d in self.detections if d.path not in user_excluded]
+        pos = slots.index(path)
+        for ref in sorted(range(len(slots)), key=lambda i: abs(i - pos)):
+            other = slots[ref]
+            plan = self.smart_plans.get(other)
+            if other in self.smart_manual_pages or plan is None:
+                continue
+            if plan.inner in ("left", "right"):
+                return (int(plan.inner != first_side) + pos - ref) % 2
+        return pos % 2
+
     def page_reanalysis_done(self):
         self.page_reanalysis_worker = None
         self.analyze_button.setEnabled(self.smart_worker is None)
@@ -3146,11 +3195,15 @@ class CropperWindow(QMainWindow):
         QMessageBox.warning(self, "重新分析本页失败", details)
 
     def page_reanalysis_finished(self, result):
+        worker = self.page_reanalysis_worker
         self.page_reanalysis_done()
         path, raw, warped, plan, state, origin = result
         index = next((i for i, d in enumerate(self.detections) if d.path == path), None)
         if index is None or path not in self.smart_pages:
             return
+        if worker is not None and not worker.excluded:
+            # A failed page that now analyzes joins the batch again.
+            self.smart_manual_pages.discard(path)
         # Analysis results changed underneath the history; as after a full
         # analysis, undo starts afresh.
         self.clear_crop_undo()
@@ -3243,6 +3296,13 @@ class CropperWindow(QMainWindow):
         if mode.startswith("bound-"):
             self.bound_width = self.crop_inner_spin.value()
             margins = margins[:3] + (0,)
+        page_indices = None
+        if pages is not None and "alternate-" in mode:
+            first_side = auto_inner_side(None, mode, 0)
+            page_indices = [
+                int(self.smart_plans[p].inner != first_side)
+                for p in paths if p not in excluded
+            ]
         worker = AutoCropWorker(
             paths,
             pages,
@@ -3256,6 +3316,7 @@ class CropperWindow(QMainWindow):
             auto_crop=self.auto_check.isChecked(),
             auto_perspective=self.perspective_auto_check.isChecked(),
             perspectives=None if pages is None else self.perspectives,
+            page_indices=page_indices,
         )
         worker.signals.progress.connect(self.worker_progress)
         worker.signals.finished.connect(self.smart_finished)
@@ -3355,12 +3416,27 @@ class CropperWindow(QMainWindow):
             self.status_label.setText("已取消；保留上次完成的裁剪方案")
             return
         paths, pages, size, plans = result
+        manual_fallbacks = worker.manual_fallbacks if worker else set()
+        skipped = [p for p in worker.skipped_pages if p not in manual_fallbacks] if worker else []
+        skip_note = ""
+        if skipped:
+            reason = "无法读取" if was_new else "重算失败，保留原方案"
+            skip_note = f"；{len(skipped)} 页{reason}（{skipped[0].name}{' 等' if len(skipped) > 1 else ''}）"
+        if not paths:
+            self.restore_applied_smart_settings()
+            if self.detections:
+                self.input_edit.setText(str(self.detections[0].path.parent))
+            self.status_label.setText(f"没有可更新的页面{skip_note}")
+            return
         self.clear_crop_undo()
         if worker is not None and was_new:
             self.applied_analysis_flags = (worker.auto_crop, worker.auto_perspective)
         if worker is not None:
             self.perspectives = worker.perspectives
-            self.raw_smart_pages = dict(zip(paths, worker.raw_pages))
+            if was_new:
+                self.raw_smart_pages = dict(zip(paths, worker.raw_pages))
+            else:
+                self.raw_smart_pages.update(zip(paths, worker.raw_pages))
         elif was_new:
             self.perspectives = {}
             self.raw_smart_pages = dict(zip(paths, pages))
@@ -3373,7 +3449,10 @@ class CropperWindow(QMainWindow):
                 "balanced",
             )
         )
-        self.smart_pages = dict(zip(paths, pages))
+        if was_new:
+            self.smart_pages = dict(zip(paths, pages))
+        else:
+            self.smart_pages.update(zip(paths, pages))
         mode = worker.mode if worker else str(self.inner_mode.currentData())
         previous_bound = self.smart_bound
         self.smart_symmetric = mode == "none"
@@ -3421,7 +3500,8 @@ class CropperWindow(QMainWindow):
                         self.smart_origins[path] = origin
             self.sync_smart_size()
         if was_new:
-            self.smart_manual_pages = set(worker.excluded_paths) if worker else set()
+            excluded = worker.excluded_paths if worker else set()
+            self.smart_manual_pages = excluded | manual_fallbacks
             self.smart_default_offsets = {}
         for path, plan in zip(paths, plans):
             if not was_new and path in self.smart_manual_pages:
@@ -3458,8 +3538,8 @@ class CropperWindow(QMainWindow):
                 {p: (0, 0) for p in paths},
                 {p: v.angle for p, v in zip(paths, plans)},
                 {p: (0, 0) for p in paths},
-                set(),
-                0,
+                set(manual_fallbacks),
+                next((i for i, p in enumerate(paths) if p in manual_fallbacks), 0),
             )
         else:
             for path, plan in zip(paths, plans):
@@ -3471,8 +3551,12 @@ class CropperWindow(QMainWindow):
             self.invalidate_full_preview_cache()
             self.load_current_preview()
         self._set_controls_enabled(True)
+        action = "已载入" if was_new else "已重算"
+        manual_note = f"；{len(manual_fallbacks)} 页需手动调整" if manual_fallbacks else ""
+        excluded_count = len(self.smart_manual_pages - self.inferred_paths)
+        excluded_note = f"；{excluded_count} 页排除自动分析、保留手调" if excluded_count else ""
         self.status_label.setText(
-            f"已载入 {len(paths)} 页；{len(self.smart_manual_pages)} 页排除自动分析、保留手调"
+            f"{action} {len(paths)} 页{manual_note}{excluded_note}{skip_note}"
         )
 
     def smart_error(self, details):
@@ -3487,6 +3571,8 @@ class CropperWindow(QMainWindow):
         if path not in self.smart_plans:
             return ""
         if path in self.smart_manual_pages:
+            if path in self.inferred_paths:
+                return "\n已放置居中裁切框，请在预览中手动调整"
             return "\n排除页：未自动分析；手动补正后与正文一起导出"
         plan = self.smart_plans[path]
         prefix = "最近一次自动计算的参考值（不随手调裁量更新）"
@@ -4874,11 +4960,12 @@ class CropperWindow(QMainWindow):
                 x, y = base_x + auto_dx + dx, base_y - auto_dy - dy
                 boxes.append((x, y, x + width + dw, y + height + dh))
                 sides.append(plan.inner)
-                notes.append(
-                    "排除页手调"
-                    if item.path in self.smart_manual_pages
-                    else "自动推荐＋手动微调"
-                )
+                if item.path not in self.smart_manual_pages:
+                    notes.append("自动推荐＋手动微调")
+                elif item.path in self.inferred_paths:
+                    notes.append("待手动调整")
+                else:
+                    notes.append("排除页手调")
             return width, height, boxes, sides, notes
         page_width, page_height = choose_common_size(self.detections)
         top = self.top_spin.value()

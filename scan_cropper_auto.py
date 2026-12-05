@@ -895,23 +895,32 @@ def solve_bound_batch(pages, width, height=None, margins=(0,0,0,0), policy='bala
     return (width,int(height)),plans
 
 
-def analyze_batch(paths,cache_dir=None,progress=None,cancel=None,bound_width=None,bound_mode='bound-left',page_indices=None):
+def analyze_batch(paths,cache_dir=None,progress=None,cancel=None,bound_width=None,bound_mode='bound-left',page_indices=None,on_skip=None):
     pages=[]
+    analyzed_paths=[]
     for i,path in enumerate(paths):
         check_cancel(cancel)
+        index = i if page_indices is None else page_indices[i]
+        side = inner_side(None,bound_mode,index) if bound_width is not None else 'left'
+        message = '识别边界 '+Path(path).name
         try:
-            index = i if page_indices is None else page_indices[i]
-            side = inner_side(None,bound_mode,index) if bound_width is not None else 'left'
             pages.append(analyze_page(path,cache_dir,cancel,bound_width,side))
+            analyzed_paths.append(path)
         except Cancelled:
             raise
         except Exception as exc:
-            # Never silently invent a successful crop for a failed page.
-            raise ValueError(f'{Path(path).name}：{exc}。可取消自动推荐，改用原有手动模式。') from exc
+            if on_skip is None or not (
+                isinstance(exc, (ValueError, OSError))
+                or (cv2 is not None and isinstance(exc, cv2.error))
+            ):
+                raise ValueError(f'{Path(path).name}：{exc}。可取消自动推荐，改用原有手动模式。') from exc
+            on_skip(path, exc)
+            message = '跳过 '+Path(path).name
         if progress:
-            progress(i+1,len(paths),'识别边界 '+Path(path).name)
-    if adapters():
-        pages=adapters().after_batch(paths,pages,cancel)
+            progress(i+1,len(paths),message)
+    check_cancel(cancel)
+    if pages and adapters():
+        pages=adapters().after_batch(analyzed_paths,pages,cancel)
     return pages
 
 
