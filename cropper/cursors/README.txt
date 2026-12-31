@@ -7,6 +7,6 @@ https://github.com/sevmeyer/mocu-xcursor, released under CC0 1.0
 and proportions.
 
 The files keep mocu's placeholder colours (#fafbfc fill, #1a1b1c outline,
-#0a0b0c shadow) and its hotspot marker (circle id="hot"); scan_cropper_cursors
+#0a0b0c shadow) and its hotspot marker (circle id="hot"); cropper.cursor_theme
 applies the theme colours and reads the hotspot when rendering. If this folder
 is removed, the preview falls back to the system cursors.

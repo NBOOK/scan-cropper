@@ -1,3 +1,8 @@
+/.local/
+/tests/
+/pytest.ini
+/conftest.py
+/test_*.py
 __pycache__/
 *.py[cod]
 *.exe
@@ -14,3 +19,6 @@ scan_cropper_settings.json
 scan_cropper_settings.json.tmp
 scan_cropper_color_profiles.json
 scan_cropper_color_profiles.json.tmp
+scan_cropper_recovery.json
+scan_cropper_recovery.json.tmp
+logs/

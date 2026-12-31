@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 import json
 import math
@@ -79,7 +79,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QTextEdit,
+    QTextBrowser,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -110,7 +112,7 @@ from scan_cropper import (
 )
 
 
-from scan_cropper_auto import (
+from cropper.auto import (
     solve_page,
     reference_angle,
     PageAnalysis,
@@ -118,6 +120,7 @@ from scan_cropper_auto import (
     Cancelled,
     analyze_batch,
     analyze_page,
+    preview_depth,
     clipped_side,
     after_single_page,
     solve_batch,
@@ -128,8 +131,11 @@ from scan_cropper_auto import (
     solve_bound_batch,
 )
 
-import scan_cropper_cursors as cursors
-from scan_cropper_perspective import (
+from cropper import crashlog
+from cropper.updates import UpdateMenu
+from cropper import cursor_theme as cursors
+from cropper.perspective import (
+    fit_feeder_targets,
     recommend as recommend_perspective,
     state_matrix,
     validate_state,
@@ -189,6 +195,8 @@ DETECTION_BRIGHT_FRACTION = 0.16
 ROTATION_CACHE_MARGIN = 256
 COLOR_PROFILE_FILENAME = "scan_cropper_color_profiles.json"
 BATCH_CONFIG_VERSION = 11
+RECOVERY_FILENAME = "scan_cropper_recovery.json"
+RECOVERY_INTERVAL_MS = 2000
 SPIN_INT_MIN = -(2**31)
 SPIN_INT_MAX = 2**31 - 1
 
@@ -231,13 +239,17 @@ def normalized_color_profile(values: object) -> dict[str, float] | None:
     return result
 
 
-def color_profile_path() -> Path:
+def data_dir() -> Path:
     base = (
         Path(sys.executable).resolve().parent
         if getattr(sys, "frozen", False)
         else Path(__file__).resolve().parent
     )
-    return base / COLOR_PROFILE_FILENAME
+    return base / ".local"
+
+
+def color_profile_path() -> Path:
+    return data_dir() / COLOR_PROFILE_FILENAME
 
 
 def application_settings_path() -> Path:
@@ -283,6 +295,31 @@ def load_color_profiles() -> tuple[dict[str, dict[str, float]], str, bool]:
     return profiles, selected, enabled
 
 
+def write_json_atomic(destination: Path, payload: object, indent: int | None = 2) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=indent) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(destination)
+
+
+def recovery_path() -> Path:
+    return color_profile_path().with_name(RECOVERY_FILENAME)
+
+
+def import_legacy_settings() -> None:
+    """Copy settings from older portable releases only if a new file is missing."""
+    for path in (application_settings_path(), color_profile_path(), recovery_path()):
+        legacy = path.parent.parent / path.name
+        if not path.exists() and legacy.is_file():
+            try:
+                write_json_atomic(path, json.loads(legacy.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as exc:
+                crashlog.write_log(f"无法导入旧配置 {legacy}：{exc}")
+
+
 def write_color_profiles(
     profiles: dict[str, dict[str, float]],
     selected: str,
@@ -295,12 +332,7 @@ def write_color_profiles(
         "enabled": enabled,
         "profiles": profiles,
     }
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
+    write_json_atomic(path, payload)
 
 
 class ColorProfileDialog(QDialog):
@@ -563,6 +595,74 @@ class FolderLineEdit(QLineEdit):
 
 
 ROTATE_CURSOR_STEP = 15
+
+
+SHORTCUTS = (
+    ("Q/E 或 PageUp/PageDown", "上一页 / 下一页"),
+    ("空格", "切换原图与裁切结果"),
+    ("方向键或 W/A/X/D", "向上、左、下、右移动裁切框 1 px"),
+    ("Ctrl+Z / Ctrl+Shift+Z", "撤销 / 重做"),
+    ("Ctrl+R", "开关参考线，按住 Ctrl 左键点两点校正"),
+    ("Esc", "取消参考线或关闭说明"),
+    ("Shift+Q/E/Z/C", "定位到左上、右上、左下、右下角"),
+    ("Shift+W/A/X/D", "定位到上、左、下、右边中点"),
+    ("Shift+S", "完整图像适合窗口"),
+    ("按住 Alt+W/A/X/D", "沿上、左、下、右边检查"),
+    ("按住 Alt+S", "依次检查四边"),
+    ("滚轮 / 左键拖动 / 双击", "缩放 / 平移 / 适合窗口"),
+    ("Ctrl+拖动框内 / 框外", "移动裁切框 / 旋转页面"),
+    ("Ctrl+拖动边 / 角", "改变尺寸 / 调整梯形"),
+    ("F1", "使用说明"),
+)
+
+
+class ShortcutBar(QLabel):
+    EDIT = "Ctrl+拖框平移、框外旋转、拖边改尺寸、拖角调梯形"
+    FULL = (
+        "Q/E 翻页  ·  W/A/D/X 平移裁切框  ·  空格 对比  ·  Shift+QWE/AD/ZXC 定位  ·  Shift+S 全图",
+        EDIT + "  ·  Alt+WADX 单边 / Alt+S 四边  ·  全部快捷键",
+    )
+    COMPACT = (
+        "Q/E 翻页  ·  W/A/D/X 平移  ·  空格 对比  ·  Shift+QWE/AD/ZXC 定位  ·  Shift+S 全图",
+        EDIT + "  ·  全部快捷键",
+    )
+    NARROW = (
+        "Q/E 翻页 · W/A/D/X 平移 · Shift+QWE/AD/ZXC 定位",
+        "Ctrl+拖框平移、框外旋转、拖边、拖角 · 全部快捷键",
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.update_hints()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.update_hints()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self.update_hints()
+
+    def update_hints(self) -> None:
+        width = self.contentsRect().width() - 2
+        measure = self.fontMetrics().horizontalAdvance
+        # Prefer a single line. Break only between navigation and editing.
+        layouts = (
+            ("  ·  ".join(self.FULL),),
+            ("  ·  ".join(self.COMPACT),),
+            self.FULL,
+            self.COMPACT,
+        )
+        rows = next((pair for pair in layouts if max(map(measure, pair)) <= width), self.NARROW)
+        line = "<br>".join(rows)
+        html = line.replace("  ", "&nbsp;&nbsp;").replace(
+            "全部快捷键", '<a href="shortcuts">全部快捷键</a>'
+        )
+        if html != self.text():
+            self.setText(html)
 
 
 class PreviewView(QGraphicsView):
@@ -1256,9 +1356,30 @@ class WorkerSignals(QObject):
     progress = Signal(int, int, str)
     finished = Signal(object)
     error = Signal(str)
+    done = Signal()
 
 
-class DetectWorker(QRunnable):
+class TrackedRunnable(QRunnable):
+    """A pool task whose signals object is released on the UI thread.
+
+    The signals QObject belongs to the UI thread. If the pool's last
+    reference to the task went away on the worker thread, the QObject would
+    be destroyed there while its queued emissions are still waiting to be
+    delivered, which crashes Qt. ``done`` is always emitted last; the window
+    holds the task until it has been delivered (see ``start_worker``).
+    """
+
+    def run(self) -> None:
+        try:
+            self.work()
+        finally:
+            self.signals.done.emit()
+
+    def work(self) -> None:
+        raise NotImplementedError
+
+
+class DetectWorker(TrackedRunnable):
     def __init__(
         self, paths: list[Path], angles: dict[Path, float] | None = None
     ) -> None:
@@ -1267,7 +1388,7 @@ class DetectWorker(QRunnable):
         self.angles = angles or {}
         self.signals = WorkerSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         try:
             total = len(self.paths)
             detections: list[Detection | None] = [None] * total
@@ -1381,7 +1502,7 @@ def place_excluded_page(path, size, cache_dir=None, cancel=None, policy="balance
         return page, centered_plan(page, size, "排除页：未能自动定位，请手动调整")
 
 
-class AutoCropWorker(QRunnable):
+class AutoCropWorker(TrackedRunnable):
     def __init__(
         self,
         paths,
@@ -1419,7 +1540,7 @@ class AutoCropWorker(QRunnable):
         self.cancel = threading.Event()
         self.signals = WorkerSignals()
 
-    def run(self):
+    def work(self):
         try:
             paths = self.paths
             body_paths = [p for p in paths if p not in self.excluded_paths]
@@ -1493,7 +1614,7 @@ class AutoCropWorker(QRunnable):
                 by_path = dict(zip(self.paths, pages))
                 body_pages = [by_path[p] for p in body_paths]
             self.raw_pages = pages
-            warped = []
+            size = self.size
             for index, path in zip(body_indices, body_paths):
                 page = by_path[path]
                 state = self.perspectives.get(path)
@@ -1520,8 +1641,16 @@ class AutoCropWorker(QRunnable):
                         state["reason"] = "四边无法可靠拟合；未自动开启，可手动调整"
                     if state is not None:
                         self.perspectives[path] = state
-                warped.append(warp_analysis(page, state))
-            body_pages = warped
+            if self.pages is None and self.auto_crop and self.auto_perspective:
+                size = fit_feeder_targets(
+                    body_pages,
+                    [self.perspectives.get(path) for path in body_paths],
+                    [auto_inner_side(page, self.mode, i) for i, page in zip(body_indices, body_pages)],
+                    size,
+                )
+            body_pages = [
+                warp_analysis(by_path[path], self.perspectives.get(path)) for path in body_paths
+            ]
             by_path.update(dict(zip(body_paths, body_pages)))
             pages = [by_path[p] for p in paths]
             if not self.auto_crop:
@@ -1570,7 +1699,7 @@ class AutoCropWorker(QRunnable):
                 else:
                     size, body_plans = solve_batch(
                         body_pages,
-                        self.size,
+                        size,
                         self.mode,
                         self.margins,
                         self.policy,
@@ -1616,7 +1745,7 @@ class AutoCropWorker(QRunnable):
             self.signals.error.emit(traceback.format_exc())
 
 
-class ReanalyzePageWorker(QRunnable):
+class ReanalyzePageWorker(TrackedRunnable):
     """Re-detect one (typically rescanned) page against the batch's size.
 
     Mirrors AutoCropWorker for a single page: the inner side follows the
@@ -1645,7 +1774,7 @@ class ReanalyzePageWorker(QRunnable):
         self.cache_dir = cache_dir
         self.signals = WorkerSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         try:
             bound = self.mode.startswith("bound-")
             width, height = self.paper_size
@@ -1673,6 +1802,8 @@ class ReanalyzePageWorker(QRunnable):
                         (0, 0, page.width, page.height), 0, page.width, page.height
                     )
                     state["reason"] = "四边无法可靠拟合；未自动开启，可手动调整"
+            if self.auto_crop and self.auto_perspective:
+                fit_feeder_targets([page], [state], [inner], (width, height))
             warped = warp_analysis(page, state)
             if not self.auto_crop:
                 x, y = (page.width - width) // 2, (page.height - height) // 2
@@ -1702,7 +1833,7 @@ class ReanalyzePageWorker(QRunnable):
             self.signals.error.emit(traceback.format_exc())
 
 
-class RotatedBoundaryWorker(QRunnable):
+class RotatedBoundaryWorker(TrackedRunnable):
     def __init__(self, generation: int, path: Path, angle: float) -> None:
         super().__init__()
         self.generation = generation
@@ -1710,7 +1841,7 @@ class RotatedBoundaryWorker(QRunnable):
         self.angle = angle
         self.signals = PreviewCacheSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         try:
             detection = detect_page(
                 self.path, 1275, DETECTION_BRIGHT_FRACTION, self.angle
@@ -1789,13 +1920,13 @@ def combine_channel_measurements(
     )
 
 
-class ChannelShiftDetectWorker(QRunnable):
+class ChannelShiftDetectWorker(TrackedRunnable):
     def __init__(self, paths: list[Path]) -> None:
         super().__init__()
         self.paths = paths
         self.signals = WorkerSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         started = time.perf_counter()
         accepted, rejected = [], []
         try:
@@ -1855,7 +1986,7 @@ class ChannelShiftDetectWorker(QRunnable):
             self.signals.error.emit(traceback.format_exc())
 
 
-class ExportWorker(QRunnable):
+class ExportWorker(TrackedRunnable):
     def __init__(
         self,
         detections: list[Detection],
@@ -1876,7 +2007,7 @@ class ExportWorker(QRunnable):
         self.channel_shifts = channel_shifts
         self.signals = WorkerSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         try:
             total = len(self.detections)
             completed = 0
@@ -1917,9 +2048,10 @@ class PreviewCacheSignals(QObject):
     ready = Signal(object)
     draft = Signal(object)
     finished = Signal(int)
+    done = Signal()
 
 
-class PreviewCacheWorker(QRunnable):
+class PreviewCacheWorker(TrackedRunnable):
     def __init__(
         self,
         generation: int,
@@ -1938,13 +2070,13 @@ class PreviewCacheWorker(QRunnable):
         self.cancel_event = cancel_event
         self.signals = PreviewCacheSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         try:
             for path, preview_box, rotation_center in self.jobs:
                 if self.cancel_event.is_set():
                     break
                 with Image.open(path) as source_file:
-                    source = source_file.convert("RGBA")
+                    source = preview_depth(source_file).convert("RGBA")
                 left, top, right, bottom = preview_box
                 cache_box = (
                     left - ROTATION_CACHE_MARGIN,
@@ -1982,7 +2114,7 @@ class PreviewCacheWorker(QRunnable):
             self.signals.finished.emit(self.generation)
 
 
-class CurrentRotationWorker(QRunnable):
+class CurrentRotationWorker(TrackedRunnable):
     def __init__(
         self,
         generation: int,
@@ -2001,12 +2133,12 @@ class CurrentRotationWorker(QRunnable):
         self.cancel_event = cancel_event
         self.signals = PreviewCacheSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         try:
             if self.cancel_event.is_set():
                 return
             with Image.open(self.path) as source_file:
-                source = source_file.convert("RGBA")
+                source = preview_depth(source_file).convert("RGBA")
             left, top, right, bottom = self.preview_box
             cache_box = (
                 left - ROTATION_CACHE_MARGIN,
@@ -2054,6 +2186,8 @@ def load_preview_source(path: Path) -> Image.Image:
     with Image.open(path) as source_file:
         # Preserve grayscale until rendering so RGB alignment is skipped just
         # as it is when exporting the original file.
+        if source_file.mode.startswith("I;16"):
+            return preview_depth(source_file)
         return (
             source_file.copy()
             if source_file.mode in {"L", "LA"}
@@ -2178,7 +2312,7 @@ def make_draft(source: Image.Image) -> PreviewDraft:
     return PreviewDraft(qimage_from_pil(small), source.size)
 
 
-class DraftWorker(QRunnable):
+class DraftWorker(TrackedRunnable):
     """Prepare quick drafts for pages ahead, so fast flipping never stalls."""
 
     def __init__(self, generation: int, path: Path, cancel_event: threading.Event) -> None:
@@ -2188,7 +2322,7 @@ class DraftWorker(QRunnable):
         self.cancel_event = cancel_event
         self.signals = PreviewCacheSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         try:
             if self.cancel_event.is_set():
                 return
@@ -2201,7 +2335,7 @@ class DraftWorker(QRunnable):
             self.signals.finished.emit(self.generation)
 
 
-class FullPreviewWorker(QRunnable):
+class FullPreviewWorker(TrackedRunnable):
     def __init__(
         self,
         generation: int,
@@ -2214,7 +2348,7 @@ class FullPreviewWorker(QRunnable):
         self.cancel_event = cancel_event
         self.signals = PreviewCacheSignals()
 
-    def run(self) -> None:
+    def work(self) -> None:
         try:
             for job in self.jobs:
                 path, rotation_angle, rotation_center = job[:3]
@@ -2302,6 +2436,9 @@ class CropperWindow(QMainWindow):
         self.full_preview_serial = 0
         self.preview_drafts: dict[Path, PreviewDraft] = {}
         self.draft_inflight: dict[Path, threading.Event] = {}
+        # Running pool tasks, released on the UI thread once ``done`` arrives.
+        self.live_workers: dict[int, TrackedRunnable] = {}
+        self.live_worker_serial = 0
         # (path, rendered angle, render signature, "full" | "draft") on screen.
         self.displayed_preview: tuple[object, ...] | None = None
         self.level_mode_active = False
@@ -2347,7 +2484,6 @@ class CropperWindow(QMainWindow):
         self.bound_width = 4300
         self.saved_inner_trim = 0
         self.mode_control_bound = False
-        self.mode_follows_ui = False
         self.smart_default_offsets: dict[Path, tuple[int, int]] = {}
         self.smart_manual_pages: set[Path] = set()
         self.smart_worker: AutoCropWorker | None = None
@@ -2432,6 +2568,8 @@ class CropperWindow(QMainWindow):
         self.settings_save_timer.setSingleShot(True)
         self.settings_save_timer.setInterval(300)
         self.settings_save_timer.timeout.connect(self.save_user_settings)
+        self.updates.settings_changed.connect(self.settings_save_timer.start)
+        self._setup_recovery()
         for control, signal in (
             (self.input_edit, "textChanged"),
             (self.output_edit, "textChanged"),
@@ -2445,6 +2583,7 @@ class CropperWindow(QMainWindow):
             (self.auto_check, "toggled"),
             (self.perspective_auto_check, "toggled"),
             (self.show_edges_check, "toggled"),
+            (self.show_shortcuts_check, "toggled"),
         ):
             getattr(control, signal).connect(
                 lambda *_: self.settings_save_timer.start()
@@ -2460,11 +2599,225 @@ class CropperWindow(QMainWindow):
             )
         )
 
+    def start_worker(
+        self, pool: QThreadPool, worker: TrackedRunnable, priority: int = 0
+    ) -> None:
+        """Start a task and keep it alive until its last signal is delivered.
+
+        The slot captures only an integer token, never the worker, so no
+        reference cycle is left for the garbage collector to break on some
+        other thread.
+        """
+        self.live_worker_serial += 1
+        token = self.live_worker_serial
+        self.live_workers[token] = worker
+        worker.signals.done.connect(
+            lambda token=token: self.live_workers.pop(token, None)
+        )
+        if priority:
+            pool.start(worker, priority)
+        else:
+            pool.start(worker)
+
+    # ---- Crash recovery ------------------------------------------------
+    #
+    # The whole batch (the same payload as "导出当前批次配置") is written to
+    # scan_cropper_recovery.json a couple of seconds after anything changes.
+    # The file records whether the program exited normally; after a crash
+    # the next start offers to restore it.
+
+    def _setup_recovery(self) -> None:
+        self.recovery_enabled = False
+        self.recovery_analysis_cache: dict[int, tuple[object, dict]] = {}
+        self.recovery_fingerprint: str | None = None
+        self.recovery_future = None
+        self.recovery_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="recovery-save"
+        )
+        self.recovery_timer = QTimer(self)
+        self.recovery_timer.setInterval(RECOVERY_INTERVAL_MS)
+        self.recovery_timer.timeout.connect(self.autosave_recovery)
+        self.recovery_timer.start()
+
+    def _recovery_snapshot(self) -> tuple[str, dict] | None:
+        """(fingerprint, payload) of the current batch, or None if none."""
+        if not self.detections:
+            return None
+        if self.smart_worker is not None or self.smart_timer.isActive():
+            # Mid-analysis state is not a batch; keep the last good save.
+            return None
+        cache = self.recovery_analysis_cache
+        payload = self.batch_config_payload(cache)
+        live = {
+            id(a)
+            for a in (*self.raw_smart_pages.values(), *self.smart_pages.values())
+        }
+        for key in [k for k in cache if k not in live]:
+            del cache[key]
+        # Analysis dicts are cached and never modified, so in the fingerprint
+        # their identity stands for their content (they hold every page's
+        # edge points, the bulk of the file), and the writer thread may share
+        # them. Everything else is copied so later edits cannot race it.
+        light = dict(payload)
+        light["pages"] = [
+            {**page, "raw_analysis": id(page["raw_analysis"])}
+            for page in payload["pages"]
+        ]
+        auto_crop = payload.get("auto_crop")
+        if isinstance(auto_crop, dict):
+            light["auto_crop"] = {
+                **auto_crop,
+                "pages": {
+                    name: {**entry, "analysis": id(entry["analysis"])}
+                    for name, entry in auto_crop["pages"].items()
+                },
+            }
+        fingerprint = json.dumps(light, sort_keys=True, default=str)
+        if fingerprint == self.recovery_fingerprint:
+            return fingerprint, {}
+        memo = {id(entry[1]): entry[1] for entry in cache.values()}
+        return fingerprint, deepcopy(payload, memo)
+
+    def autosave_recovery(self, clean_exit: bool = False, wait: bool = False) -> None:
+        if not self.recovery_enabled:
+            return
+        if self.recovery_future is not None and not self.recovery_future.done():
+            if not wait:
+                return  # Still writing the previous one; try next tick.
+            self.recovery_future.result()
+        try:
+            snapshot = self._recovery_snapshot()
+        except Exception:
+            crashlog.write_log(
+                "自动保存失败：\n" + traceback.format_exc()
+            )
+            return
+        if snapshot is None:
+            if clean_exit:
+                self._mark_recovery_clean()
+            return
+        fingerprint, payload = snapshot
+        if not payload and not clean_exit:
+            return
+        if not payload:
+            self._mark_recovery_clean()
+            return
+        document = {
+            "format": "scan-cropper-recovery",
+            "version": 1,
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "clean_exit": clean_exit,
+            "batch": payload,
+        }
+
+        def write() -> None:
+            try:
+                write_json_atomic(recovery_path(), document, indent=None)
+            except Exception:
+                crashlog.write_log(
+                    "自动保存写入失败：\n" + traceback.format_exc()
+                )
+                raise
+
+        self.recovery_future = self.recovery_executor.submit(write)
+        self.recovery_fingerprint = fingerprint
+        if wait:
+            try:
+                self.recovery_future.result()
+            except Exception:
+                pass
+
+    def _mark_recovery_clean(self) -> None:
+        """Record a normal exit in the existing recovery file."""
+        path = recovery_path()
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(document, dict) and not document.get("clean_exit"):
+                document["clean_exit"] = True
+                write_json_atomic(path, document, indent=None)
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def read_recovery() -> dict | None:
+        try:
+            document = json.loads(recovery_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if (
+            not isinstance(document, dict)
+            or document.get("format") != "scan-cropper-recovery"
+            or not isinstance(document.get("batch"), dict)
+        ):
+            return None
+        return document
+
+    @staticmethod
+    def _recovery_summary(document: dict) -> str:
+        batch = document["batch"]
+        pages = batch.get("pages")
+        count = len(pages) if isinstance(pages, list) else 0
+        return (
+            f"保存时间：{document.get('saved_at', '未知')}\n"
+            f"扫描目录：{batch.get('input_dir', '未知')}\n"
+            f"页数：{count}"
+        )
+
+    def offer_session_recovery(self) -> None:
+        """Called once after the window is shown."""
+        try:
+            document = self.read_recovery()
+            if document is None or document.get("clean_exit"):
+                return
+            crashlog.write_log("发现上次未正常退出时的自动保存")
+            answer = QMessageBox.question(
+                self,
+                "恢复上次的工作？",
+                "上次程序没有正常退出。找到了自动保存的批次：\n\n"
+                + self._recovery_summary(document)
+                + "\n\n是否恢复？选“否”也可以稍后从“批次”菜单"
+                "的“恢复上次自动保存…”恢复，直到开始分析新的批次为止。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self.load_batch_config(
+                    document["batch"],
+                    f"已恢复 {document.get('saved_at', '')} 自动保存的批次",
+                    "恢复失败",
+                )
+        finally:
+            self.recovery_enabled = True
+
+    def restore_recovery_from_menu(self) -> None:
+        document = self.read_recovery()
+        if document is None:
+            QMessageBox.information(self, "没有自动保存", "没有找到可恢复的自动保存。")
+            return
+        question = "恢复下面这份自动保存的批次？\n\n" + self._recovery_summary(document)
+        if self.detections:
+            question += "\n\n这会替换当前窗口中的检测框和逐页微调。"
+        answer = QMessageBox.question(
+            self,
+            "恢复上次自动保存",
+            question,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.load_batch_config(
+                document["batch"],
+                f"已恢复 {document.get('saved_at', '')} 自动保存的批次",
+                "恢复失败",
+            )
+
     def restore_user_settings(self, restore_paths=True):
         try:
             raw = json.loads(application_settings_path().read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return
+            self.updates.restore(raw.get("updates"))
+            self.show_shortcuts_check.setChecked(raw.get("show_shortcuts") is not False)
             for key, minimum, maximum in [
                 ("sweep_short_duration", 0.1, 60.0),
                 ("sweep_start_delay", 0.0, 10.0),
@@ -2581,6 +2934,7 @@ class CropperWindow(QMainWindow):
         )
         payload = {
             "version": 4,
+            "updates": self.updates.settings(),
             "input_dir": self.input_edit.text(),
             "output_dir": self.output_edit.text(),
             "inner_side": self.mode_side_combo.currentData(),
@@ -2595,6 +2949,7 @@ class CropperWindow(QMainWindow):
             "background": self.background_combo.currentData(),
             "policy": "balanced",
             "show_edges": self.show_edges_check.isChecked(),
+            "show_shortcuts": self.show_shortcuts_check.isChecked(),
             "show_full_preview": self.prefer_full_preview,
             "window_geometry": self.saveGeometry().toBase64().data().decode("ascii"),
             "splitter_sizes": self.main_splitter.sizes(),
@@ -2603,13 +2958,7 @@ class CropperWindow(QMainWindow):
             "inspection_scale": self.inspection_scale,
         }
         try:
-            path = application_settings_path()
-            temporary = path.with_suffix(path.suffix + ".tmp")
-            temporary.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            temporary.replace(path)
+            write_json_atomic(application_settings_path(), payload)
         except OSError as exc:
             self.status_label.setText(f"设置保存失败：{exc}")
 
@@ -2923,21 +3272,12 @@ class CropperWindow(QMainWindow):
         self.preview_view.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        self.preview_view.setMinimumSize(QSize(500, 600))
+        self.preview_view.setMinimumSize(QSize(500, 500))
         self.update_preview_background()
         preview_layout.addWidget(self.preview_view, 1)
-        preview_help = QLabel(
-            "滚轮缩放 · 左键拖拽平移 · Ctrl + 左键拖拽裁切框 · 双击适合窗口　"
-            "空格切换完整图像与裁切预览　"
-            "3× 像素显示 · 6× 像素网格　"
-            "方向键 / WAXD 每次移动裁切框 1px · Q / E、PageUp / PageDown 翻页"
-        )
-        preview_help.setToolTip(preview_help.text())
-        preview_help.setText(
-            "Ctrl+拖框 · Ctrl+框外拖动旋转 · Shift+QWE/AD/ZXC 定位 · Shift+S 全图 · 重按回退 · Alt+WAXD 单边／Alt+S 四边 · Q/E 翻页"
-        )
-        preview_help.setWordWrap(True)
-        preview_layout.addWidget(preview_help)
+        self.preview_help = ShortcutBar()
+        self.preview_help.linkActivated.connect(self.show_shortcuts)
+        preview_layout.addWidget(self.preview_help)
         splitter.addWidget(preview_panel)
         splitter.setStretchFactor(1, 1)
 
@@ -2986,12 +3326,11 @@ class CropperWindow(QMainWindow):
             self.mode_side_combo.setCurrentIndex(self.mode_side_combo.findData(side))
             self.alternate_check.setChecked("alternate-" in mode)
             self.fixed_width_check.setChecked(mode.startswith("bound-"))
+        # The inner spin follows the selected mode at once, so the width can
+        # be entered before 分析文件夹. While that differs from the analyzed
+        # mode, the current crop keeps its applied inner value (see
+        # batch_inner_pending), so it is not reinterpreted.
         bound = str(self.inner_mode.currentData()).startswith("bound-")
-        if self.smart_pages and not self.mode_follows_ui:
-            # Mode changes apply at the next 分析文件夹. Until then the batch
-            # spins keep the meaning of the analyzed mode (inner trim versus
-            # image width), so the current crop is not reinterpreted.
-            bound = self.smart_bound
         self.perspective_auto_check.setEnabled(self.smart_worker is None)
         if bound != self.mode_control_bound:
             value = self.crop_inner_spin.value()
@@ -3049,14 +3388,34 @@ class CropperWindow(QMainWindow):
             self.crop_inner_spin,
         )
 
+    def batch_inner_pending(self) -> bool:
+        """The inner spin shows a mode change not yet analyzed."""
+        return bool(self.smart_pages) and self.mode_control_bound != self.smart_bound
+
     def smart_crop_values(self):
-        return tuple(spin.value() for spin in self.smart_crop_spins())
+        """The batch trims the current crop uses."""
+        values = tuple(spin.value() for spin in self.smart_crop_spins())
+        if self.batch_inner_pending():
+            held = self.bound_width if self.smart_bound else self.saved_inner_trim
+            values = values[:3] + (held,)
+        return values
+
+    def set_batch_spins(self, values):
+        pending = self.batch_inner_pending()
+        for spin, value in zip(self.smart_crop_spins(), values):
+            if spin is self.crop_inner_spin and pending:
+                if self.smart_bound:
+                    self.bound_width = value
+                else:
+                    self.saved_inner_trim = value
+                continue
+            with QSignalBlocker(spin):
+                spin.setValue(value)
 
     def set_smart_crop(self, paper_size, crop):
         self.smart_paper_size = tuple(paper_size)
-        for spin, value in zip(self.smart_crop_spins(), crop):
-            with QSignalBlocker(spin):
-                spin.setValue(value)
+        self.update_mode_controls()
+        self.set_batch_spins(crop)
         self.sync_smart_size()
         self.undo_batch_values = self.smart_crop_values()
 
@@ -3129,11 +3488,6 @@ class CropperWindow(QMainWindow):
         ):
             return
         item = self.detections[self.current_index]
-        base = (
-            Path(sys.executable).parent
-            if getattr(sys, "frozen", False)
-            else Path(__file__).parent
-        )
         # A page whose detection failed is a body page waiting for a rescan,
         # not an excluded one: analyze it normally.
         excluded = (
@@ -3150,7 +3504,7 @@ class CropperWindow(QMainWindow):
             mode,
             self.smart_paper_size,
             *self.applied_analysis_flags,
-            base / ".scan-cropper-cache",
+            data_dir() / "cache",
             [p for path, p in self.raw_smart_pages.items()
              if path != item.path and path not in self.smart_manual_pages],
             excluded,
@@ -3161,7 +3515,7 @@ class CropperWindow(QMainWindow):
         self.reanalyze_page_button.setEnabled(False)
         self.analyze_button.setEnabled(False)
         self.status_label.setText(f"正在重新分析 {item.path.name}…")
-        self.thread_pool.start(worker)
+        self.start_worker(self.thread_pool, worker)
 
     def alternation_slot(self, path, mode):
         """0 when ``path`` takes the first page's inner side, 1 otherwise.
@@ -3286,13 +3640,9 @@ class CropperWindow(QMainWindow):
         self.detect_color_shift_action.setEnabled(False)
         self.cancel_auto_button.setEnabled(True)
         self.cancel_auto_button.show()
-        base = (
-            Path(sys.executable).parent
-            if getattr(sys, "frozen", False)
-            else Path(__file__).parent
-        )
         mode = str(self.inner_mode.currentData()) if mode is None else mode
-        margins = self.smart_crop_values()
+        # The spins as shown: a pending mode change applies now.
+        margins = tuple(spin.value() for spin in self.smart_crop_spins())
         if mode.startswith("bound-"):
             self.bound_width = self.crop_inner_spin.value()
             margins = margins[:3] + (0,)
@@ -3310,7 +3660,7 @@ class CropperWindow(QMainWindow):
             mode,
             margins,
             "balanced",
-            base / ".scan-cropper-cache",
+            data_dir() / "cache",
             excluded,
             self.bound_width if mode.startswith("bound-") else None,
             auto_crop=self.auto_check.isChecked(),
@@ -3327,7 +3677,7 @@ class CropperWindow(QMainWindow):
         self.alternate_check.setEnabled(False)
         self.fixed_width_check.setEnabled(False)
         self.smart_group.setEnabled(False)
-        self.thread_pool.start(worker)
+        self.start_worker(self.thread_pool, worker)
 
     def recalculate_smart(self, *_):
         if not self.smart_pages or self.smart_worker is not None:
@@ -3367,7 +3717,6 @@ class CropperWindow(QMainWindow):
 
     def finish_smart_controls(self):
         self.smart_worker = None
-        self.mode_follows_ui = False
         self.cancel_auto_button.setEnabled(False)
         self.cancel_auto_button.hide()
         self.analyze_button.setEnabled(True)
@@ -3582,7 +3931,7 @@ class CropperWindow(QMainWindow):
             f"估计最宽缺边 {plan.max_outside:.0f}px；最深额外裁入 {plan.max_trim:.0f}px\n{warnings}"
         )
 
-    def smart_config(self):
+    def smart_config(self, analysis_cache: dict | None = None):
         if not self.smart_size:
             return None
         return {
@@ -3596,7 +3945,7 @@ class CropperWindow(QMainWindow):
             "excluded_pages": self.excluded_pages_edit.text(),
             "pages": {
                 p.name: {
-                    "analysis": a.to_dict(),
+                    "analysis": self._analysis_dict(a, analysis_cache),
                     "plan": self.smart_plans[p].to_dict(),
                     "manual": p in self.smart_manual_pages,
                     "default_offset": self.smart_default_offsets[p],
@@ -3791,12 +4140,24 @@ class CropperWindow(QMainWindow):
             )
         )
         self.import_batch_config_action.triggered.connect(self.import_batch_config)
+        self.restore_recovery_action = self.batch_menu.addAction("恢复上次自动保存…")
+        self.restore_recovery_action.triggered.connect(self.restore_recovery_from_menu)
+        # Not while an analysis or export is running, just like importing.
+        self.import_batch_config_action.changed.connect(
+            lambda: self.restore_recovery_action.setEnabled(
+                self.import_batch_config_action.isEnabled()
+            )
+        )
 
         self.batch_menu.addSeparator()
         self.batch_menu.addAction(self.recalculate_action)
         view_menu = self.menuBar().addMenu("视图")
         self.add_control_menu(view_menu, "背景颜色", self.background_combo)
         view_menu.addAction(self.show_edges_check)
+        self.show_shortcuts_check = view_menu.addAction("显示底部快捷键")
+        self.show_shortcuts_check.setCheckable(True)
+        self.show_shortcuts_check.setChecked(True)
+        self.show_shortcuts_check.toggled.connect(self.preview_help.setVisible)
         view_menu.addAction("扫边与定位设置…").triggered.connect(
             self.edit_inspection_settings
         )
@@ -3819,6 +4180,63 @@ class CropperWindow(QMainWindow):
         self.detect_color_shift_action.triggered.connect(
             self.detect_current_color_shift
         )
+
+        self.help_menu = QMenu("帮助", self)
+        self.menuBar().addMenu(self.help_menu)
+        self.guide_action = self.help_menu.addAction("使用说明")
+        self.guide_action.setShortcut(QKeySequence("F1"))
+        self.guide_action.triggered.connect(self.show_usage_guide)
+        self.help_menu.addAction("全部快捷键").triggered.connect(self.show_shortcuts)
+        self.help_menu.addSeparator()
+        self.updates = UpdateMenu(self, __version__, self.help_menu)
+
+    def show_shortcuts(self):
+        rows = "".join(
+            f"<tr><td><b>{keys}</b></td><td>{description}</td></tr>"
+            for keys, description in SHORTCUTS
+        )
+        self._show_help(
+            "全部快捷键",
+            f'<table cellspacing="0" cellpadding="3" width="100%">{rows}</table>'
+            "<p>Shift 定位后再按同一组合键还原。Alt 扫边时松开即还原。<br>"
+            "放大至 3 倍显示像素，6 倍显示像素网格。</p>",
+        )
+
+    def show_usage_guide(self):
+        self._show_help(
+            "使用说明",
+            "<h3>1　选择文件夹</h3>"
+            "选择或拖入扫描原图文件夹，确认输出目录。程序按文件名自然排序，自动识别纸边，无需选择扫描仪。"
+            "<h3>2　分析页面</h3>"
+            "内侧是靠书脊的一边。左右页交替时，按首张参与分析的页面选择内侧方向，勾选“交替”。"
+            "未拆书、看不到内侧纸边时，勾选“指定宽度”并填写页宽。<br>"
+            "封面等特殊页可填入“排除分析页码”（如 1,2,5-8）。这些页不计入交替，仍会一起导出。"
+            "勾选“自动裁切”和“自动梯形校正”，点击“分析文件夹”。"
+            "<h3>3　检查和微调</h3>"
+            "黄框是取图范围，青色纸边可在“视图”菜单打开。按空格对比原图和裁切结果。"
+            "整批裁量填 0 保留自动结果，正数多裁，负数多留。个别页可用“当前页微调”。<br>"
+            "按住 Ctrl 拖动框内可移框，拖边可改尺寸，拖角可调梯形，拖动框外可旋转。<br>"
+            "按住 Shift，用 Q/W/E、A/S/D、Z/X/C 定位到上、中、下三排。Shift+S 显示全图，"
+            "再按同一组合键还原。按住 Alt 加 W/A/X/D 检查上、左、下、右边，Alt+S 检查四边，松开还原。"
+            "<h3>4　导出或保存进度</h3>"
+            "点击“导出全部裁切图”或“导出指定页码”。想下次继续微调，请在退出前导出批次配置，"
+            "保留原图位置。下次从“批次”菜单导入配置即可。"
+        )
+
+    def _show_help(self, title, content):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QVBoxLayout(dialog)
+        guide = QTextBrowser(dialog)
+        guide.setHtml(content)
+        layout.addWidget(guide)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(600, 490)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
 
     def edit_inspection_settings(self):
         self.stop_edge_sweep()
@@ -3957,6 +4375,22 @@ class CropperWindow(QMainWindow):
         )
         if not filename:
             return
+        payload = self.batch_config_payload()
+        destination = Path(filename)
+        try:
+            write_json_atomic(destination, payload)
+        except OSError as exc:
+            QMessageBox.critical(self, "导出失败", str(exc))
+            return
+        self.status_label.setText(f"批次配置已导出：{destination}")
+
+    def batch_config_payload(self, analysis_cache: dict | None = None) -> dict:
+        """The whole batch, as written by export and by the recovery autosave.
+
+        ``analysis_cache`` maps id(PageAnalysis) -> (analysis, dict) so the
+        autosave does not deep-copy every page's edge arrays on each tick.
+        """
+        input_dir = self.detections[0].path.parent
         selected_profile = self.color_profile_combo.currentText()
         payload = {
             "format": "scan-cropper-batch",
@@ -3964,7 +4398,7 @@ class CropperWindow(QMainWindow):
             "input_dir": str(input_dir.resolve()),
             "output_dir": self.output_edit.text().strip(),
             "current_index": self.current_index,
-            "auto_crop": self.smart_config(),
+            "auto_crop": self.smart_config(analysis_cache),
             "crop_settings": {
                 "inner_mode": self.applied_inner_mode(),
                 "preview_background": str(self.background_combo.currentData()),
@@ -4000,10 +4434,8 @@ class CropperWindow(QMainWindow):
                     "offset_y": offset_y,
                     "rotation": self.page_rotations.get(item.path, 0.0),
                     "perspective": self.perspectives.get(item.path),
-                    "raw_analysis": (
-                        self.raw_smart_pages[item.path].to_dict()
-                        if item.path in self.raw_smart_pages
-                        else None
+                    "raw_analysis": self._analysis_dict(
+                        self.raw_smart_pages.get(item.path), analysis_cache
                     ),
                     "width_delta": self.page_size_deltas.get(item.path, (0, 0))[0],
                     "height_delta": self.page_size_deltas.get(item.path, (0, 0))[1],
@@ -4011,19 +4443,20 @@ class CropperWindow(QMainWindow):
                 }
             )
         payload["pages"] = pages
-        destination = Path(filename)
-        try:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            temporary = destination.with_suffix(destination.suffix + ".tmp")
-            temporary.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            temporary.replace(destination)
-        except OSError as exc:
-            QMessageBox.critical(self, "导出失败", str(exc))
-            return
-        self.status_label.setText(f"批次配置已导出：{destination}")
+        return payload
+
+    @staticmethod
+    def _analysis_dict(analysis, cache: dict | None):
+        if analysis is None:
+            return None
+        if cache is None:
+            return analysis.to_dict()
+        entry = cache.get(id(analysis))
+        # Keep the analysis itself in the entry so its id cannot be reused.
+        if entry is None or entry[0] is not analysis:
+            entry = (analysis, analysis.to_dict())
+            cache[id(analysis)] = entry
+        return entry[1]
 
     @staticmethod
     def _finite_config_number(value: object, label: str) -> float:
@@ -4056,6 +4489,16 @@ class CropperWindow(QMainWindow):
             return
         try:
             raw = json.loads(Path(filename).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "导入批次配置失败", str(exc))
+            return
+        self.load_batch_config(raw, f"批次配置已导入：{filename}")
+
+    def load_batch_config(
+        self, raw: object, done_message: str, failure_title: str = "导入批次配置失败"
+    ) -> bool:
+        """Replace the current batch with a saved one; False if not loaded."""
+        try:
             if not isinstance(raw, dict):
                 raise ValueError("配置顶层必须是对象")
             if raw.get("format") != "scan-cropper-batch":
@@ -4084,7 +4527,7 @@ class CropperWindow(QMainWindow):
                     self.input_edit.text(),
                 )
                 if not replacement:
-                    return
+                    return False
                 input_dir = Path(replacement)
 
             raw_pages = raw.get("pages")
@@ -4259,12 +4702,13 @@ class CropperWindow(QMainWindow):
             if config_version < 4:
                 self.refresh_legacy_boundaries(rotations)
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            QMessageBox.critical(self, "导入批次配置失败", str(exc))
-            return
+            QMessageBox.critical(self, failure_title, str(exc))
+            return False
         self.status_label.setText(
-            f"批次配置已导入：{filename}"
+            done_message
             + ("；正在后台更新旋转后边界" if config_version < 4 else "")
         )
+        return True
 
     def _activate_imported_batch(
         self,
@@ -4336,7 +4780,7 @@ class CropperWindow(QMainWindow):
         )
         self.import_boundary_worker = worker
         self.status_label.setText("正在后台更新旧配置的旋转后边界…")
-        self.thread_pool.start(worker, -1)
+        self.start_worker(self.thread_pool, worker, -1)
 
     def legacy_boundaries_ready(
         self,
@@ -4547,9 +4991,7 @@ class CropperWindow(QMainWindow):
             self.stop_edge_sweep()
             self.position_jump = None
             if kind == 'batch':
-                for spin,value in zip(self.smart_crop_spins(),saved):
-                    with QSignalBlocker(spin):
-                        spin.setValue(value)
+                self.set_batch_spins(saved)
                 self.update_smart_crop()
             else:
                 path = saved['path']
@@ -4730,14 +5172,7 @@ class CropperWindow(QMainWindow):
 
         if self.smart_worker is not None:
             return
-        # A pending mode change takes effect now: the batch spins switch to
-        # the meaning of the selected mode before its values are read.
-        self.mode_follows_ui = True
-        self.update_mode_controls()
         self.start_smart(paths)
-        if self.smart_worker is None:
-            self.mode_follows_ui = False
-            self.update_mode_controls()
 
     def worker_progress(self, done: int, total: int, message: str) -> None:
         self.progress.setRange(0, total)
@@ -4821,7 +5256,7 @@ class CropperWindow(QMainWindow):
         worker.signals.finished.connect(self.color_shift_detection_finished)
         worker.signals.error.connect(self.color_shift_detection_error)
         self.channel_shift_worker = worker
-        self.thread_pool.start(worker)
+        self.start_worker(self.thread_pool, worker)
 
     @staticmethod
     def practical_shift(value: float) -> float:
@@ -5057,7 +5492,7 @@ class CropperWindow(QMainWindow):
             worker.signals.ready.connect(self.rotated_boundary_ready)
             worker.signals.finished.connect(self.rotated_boundary_finished)
             self.boundary_worker = worker
-            self.rotation_thread_pool.start(worker)
+            self.start_worker(self.rotation_thread_pool, worker)
         self.refresh_preview()
 
     def rotated_boundary_ready(self, result: object) -> None:
@@ -5581,11 +6016,17 @@ class CropperWindow(QMainWindow):
         self.status_label.setText("扫边完成；松开按键恢复原视角")
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        # Modal dialogs handle their own navigation and confirmation keys.
+        if event.type() in (
+            QEvent.Type.ShortcutOverride,
+            QEvent.Type.KeyPress,
+            QEvent.Type.KeyRelease,
+        ) and QApplication.activeModalWidget() is not None:
+            return super().eventFilter(watched, event)
         if (
             self.level_mode_active
             and event.type() == QEvent.Type.KeyPress
             and event.key() == Qt.Key.Key_Escape
-            and QApplication.activeModalWidget() is None
         ):
             self.set_level_mode(False)
             return True
@@ -5593,7 +6034,7 @@ class CropperWindow(QMainWindow):
                 and event.key() == Qt.Key.Key_Z
                 and event.modifiers() in (Qt.KeyboardModifier.ControlModifier,
                     Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
-                and QApplication.activeModalWidget() is None and not self.text_input_active(watched)):
+                and not self.text_input_active(watched)):
             if event.type() == QEvent.Type.ShortcutOverride:
                 event.accept()
             elif not event.isAutoRepeat():
@@ -5627,7 +6068,7 @@ class CropperWindow(QMainWindow):
             QEvent.Type.ShortcutOverride,
             QEvent.Type.KeyPress,
             QEvent.Type.KeyRelease,
-        ) and self.text_input_active(watched):
+        ) and self.text_input_active(watched) and event.key() != Qt.Key.Key_F1:
             modifiers = event.modifiers()
             shift_jump = (
                 event.key() in jump_keys
@@ -5673,7 +6114,6 @@ class CropperWindow(QMainWindow):
                 | Qt.KeyboardModifier.AltModifier
                 | Qt.KeyboardModifier.MetaModifier
             )
-            and QApplication.activeModalWidget() is None
         ):
             if event.type() == QEvent.Type.ShortcutOverride:
                 event.accept()
@@ -5687,7 +6127,6 @@ class CropperWindow(QMainWindow):
             and event.modifiers() & Qt.KeyboardModifier.AltModifier
             and not event.modifiers()
             & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
-            and QApplication.activeModalWidget() is None
         ):
             if event.type() == QEvent.Type.ShortcutOverride:
                 event.accept()
@@ -5862,7 +6301,7 @@ class CropperWindow(QMainWindow):
             )
             self.full_preview_inflight[key] = (serial, worker)
             # Nearer pages first; the current page always leads the queue.
-            self.full_preview_thread_pool.start(worker, len(jobs) - rank)
+            self.start_worker(self.full_preview_thread_pool, worker, len(jobs) - rank)
         self.schedule_preview_drafts(ahead, behind)
         if not jobs:
             if self.pending_full_toggle and not self.show_full_preview:
@@ -5900,7 +6339,7 @@ class CropperWindow(QMainWindow):
                 )
             )
             self.draft_inflight[path] = cancel
-            self.draft_thread_pool.start(worker)
+            self.start_worker(self.draft_thread_pool, worker)
 
     def preview_draft_ready(self, result: object) -> None:
         _, path, draft = result  # type: ignore[misc]
@@ -6097,7 +6536,7 @@ class CropperWindow(QMainWindow):
         worker.signals.ready.connect(self.current_rotation_ready)
         worker.signals.finished.connect(self.current_rotation_finished)
         self.current_rotation_worker = worker
-        self.rotation_thread_pool.start(worker)
+        self.start_worker(self.rotation_thread_pool, worker)
 
     def current_rotation_ready(self, result: object) -> None:
         generation, key, cache_box, image = result  # type: ignore[misc]
@@ -6187,7 +6626,7 @@ class CropperWindow(QMainWindow):
         worker.signals.ready.connect(self.preview_cache_ready)
         worker.signals.finished.connect(self.preview_cache_finished)
         self.preview_cache_worker = worker
-        self.thread_pool.start(worker, -1)
+        self.start_worker(self.thread_pool, worker, -1)
 
     def preview_cache_ready(self, result: object) -> None:
         generation, key, cache_box, image = result  # type: ignore[misc]
@@ -6400,10 +6839,14 @@ class CropperWindow(QMainWindow):
             self.settings_save_timer.start()
 
     def closeEvent(self, event):
+        self.updates.close()
         self.edge_jump_pending = None
         self.stop_edge_sweep()
         self.settings_save_timer.stop()
         self.save_user_settings()
+        self.recovery_timer.stop()
+        self.autosave_recovery(clean_exit=True, wait=True)
+        self.recovery_executor.shutdown(wait=True)
         self.smart_timer.stop()
         if self.smart_worker:
             self.smart_worker.cancel.set()
@@ -6529,7 +6972,7 @@ class CropperWindow(QMainWindow):
         worker.signals.finished.connect(self.export_finished)
         worker.signals.error.connect(self.worker_error)
         self.active_worker = worker
-        self.thread_pool.start(worker)
+        self.start_worker(self.thread_pool, worker)
 
     def export_finished(self, result: object) -> None:
         self.active_worker = None
@@ -6545,6 +6988,8 @@ class CropperWindow(QMainWindow):
 
 
 def main() -> int:
+    crashlog.install(data_dir(), __version__)
+    import_legacy_settings()
     app = QApplication(sys.argv)
     app.setApplicationName("扫图裁切")
     app.setApplicationVersion(__version__)
@@ -6553,7 +6998,16 @@ def main() -> int:
         initial = Path(sys.argv[1])
     window = CropperWindow(initial)
     window.show()
-    return app.exec()
+
+    def startup():
+        window.offer_session_recovery()
+        if window.isVisible():
+            window.updates.on_startup()
+
+    QTimer.singleShot(0, startup)
+    result = app.exec()
+    crashlog.log_shutdown()
+    return result
 
 
 if __name__ == "__main__":

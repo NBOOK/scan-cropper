@@ -24,7 +24,7 @@ try:
 except ImportError:
     cv2 = None
 
-VERSION = 6
+VERSION = 7
 SIDES = ('left', 'right', 'top', 'bottom')
 POLICIES = {'less_fill': (1.0, 4.0), 'balanced': (1.0, 1.6), 'preserve': (2.5, 1.0)}
 
@@ -33,22 +33,18 @@ _ADAPTERS = None
 
 
 def adapters():
-    """The optional scanner-adaptation module, or None when it is absent.
-
-    scan_cropper_adapters holds every step written for one particular
-    scanner setup. When the file exists its steps run at the few hook points
-    below; deleting it leaves the generic detection.
-    """
+    """Load optional refinements for shadows, narrow margins and bed artifacts."""
     global _ADAPTERS
     if _ADAPTERS is None:
-        if getattr(sys, 'frozen', False):
-            # The packaged app ships the file beside the .exe, so it can be
-            # deleted there just the same.
-            folder = str(Path(sys.executable).resolve().parent)
-            if folder not in sys.path:
-                sys.path.insert(0, folder)
         try:
-            import scan_cropper_adapters as module
+            if getattr(sys, 'frozen', False):
+                # Releases keep the removable adapter next to the executable.
+                folder = str(Path(sys.executable).resolve().parent)
+                if folder not in sys.path:
+                    sys.path.insert(0, folder)
+                import scan_cropper_adapters as module
+            else:
+                import cropper.scan_cropper_adapters as module
         except ImportError:
             module = False
         _ADAPTERS = module
@@ -80,15 +76,24 @@ class PageAnalysis:
     roughness: dict
     warnings: list[str]
     fingerprint: str = ''
+    feeder: bool = False
+    black_backing: bool = False
 
     def to_dict(self):
         return asdict(self)
 
     @classmethod
     def from_dict(cls, raw):
+        # Early loose-sheet batch files used a numeric inset.
+        if 'edge_clearance' in raw:
+            raw = raw.copy()
+            raw['feeder'] = bool(raw.pop('edge_clearance'))
         result = cls(**raw)
         if not (1 <= result.width <= 100000 and 1 <= result.height <= 100000):
             raise ValueError('自动分析的原图尺寸无效')
+        if (not isinstance(result.feeder, bool) or not isinstance(result.black_backing, bool)
+                or (result.black_backing and not result.feeder)):
+            raise ValueError('自动分析的进纸模式无效')
         if Path(result.name).name != result.name:
             raise ValueError('自动分析的文件名无效')
         for side in SIDES:
@@ -337,9 +342,15 @@ def _analyze_light_background(gray, small, background, noise, name, fingerprint,
         raise ValueError('纸张与浅色背景的分界不够可靠，请手动调整')
     seed=dict(left=float(columns[0]*factor),right=float((columns[-1]+1)*factor),
               top=float(rows[0]*factor),bottom=float((rows[-1]+1)*factor))
-    texture=cv2.GaussianBlur(small.astype(np.float32),(7,7),0)
-    gradient=np.hypot(cv2.Sobel(texture,cv2.CV_32F,1,0)/8,cv2.Sobel(texture,cv2.CV_32F,0,1)/8)
-    edges={}; confidence={}; angles={}; roughness={}; complexity={}; warnings=[]
+    return _trace_mask(gray, small, mask, seed, factor, rim, name, fingerprint,
+                       bidirectional=True, prefer_near=dark_backing, fixed_width=fixed_width)
+
+
+def _trace_mask(gray, small, mask, seed, factor, rim, name, fingerprint, *,
+                bidirectional=False, prefer_near=False, fixed_width=None, scan_start=None):
+    """Refine the outer envelope of a coarse paper mask on the original pixels."""
+    h, w = gray.shape
+    traces={}; warnings=[]
     for side in SIDES:
         vertical=side in ('left','right')
         axis=1 if vertical else 0
@@ -355,32 +366,57 @@ def _analyze_light_background(gray, small, background, noise, name, fingerprint,
             c,angle,rough=0.,0.,0.
         else:
             p,c,angle,rough=_sample_edge(gray,side,seed,factor,rim,coarse,
-                                       bidirectional=True,prefer_near=dark_backing)
-        if side=='top' and seed['top']<factor*2 and c<.6:
+                                       bidirectional=bidirectional,prefer_near=prefer_near,
+                                       scan_start=scan_start)
+        if bidirectional and side=='top' and seed['top']<factor*2 and c<.6:
             # A clipped page has no physical transition above it. Do not use
             # an uncertain printed line inside the page as its missing edge.
             p[:,1]=0.
             c,angle,rough=0.,0.,0.
             warnings.append('上纸边不完整或缺少背景，按图像边界保留')
+        traces[side]=p,c,angle,rough
+    margin = factor*2 if bidirectional else 2
+    touching = seed['top'] < margin or seed['bottom'] > h-margin
+    return _page_from_traces(gray, small, traces, name, fingerprint, warnings,
+                             fixed_width=fixed_width, touching=touching,
+                             missing_texture=0. if bidirectional else 8.)
+
+
+def _page_from_traces(gray, small, traces, name, fingerprint, warnings, *,
+                      fixed_width=None, touching=False, feeder=False,
+                      black_backing=False, missing_texture=0.):
+    """Measure content just inside each edge, independent of the detector."""
+    h,w=gray.shape; sh,sw=small.shape
+    factor=w/sw
+    texture=cv2.GaussianBlur(small.astype(np.float32),(7,7),0)
+    gradient=np.hypot(cv2.Sobel(texture,cv2.CV_32F,1,0)/8,cv2.Sobel(texture,cv2.CV_32F,0,1)/8)
+    edges={}; confidence={}; angles={}; roughness={}; complexity={}
+    for side,(p,c,angle,rough) in traces.items():
         edges[side]=p.tolist(); confidence[side]=c; angles[side]=angle; roughness[side]=rough
         values=[]
         direction={'left':(1,0),'right':(-1,0),'top':(0,1),'bottom':(0,-1)}[side]
         for x,y in p/factor:
             x=int(round(x+direction[0]*12)); y=int(round(y+direction[1]*12))
             patch=gradient[max(0,y-7):min(sh,y+8),max(0,x-7):min(sw,x+8)]
-            values.append(float(np.clip(float(np.percentile(patch,80))/12.,0,1)) if patch.size else 0.)
+            value = float(np.percentile(patch,80)) if patch.size else missing_texture
+            values.append(float(np.clip(value/12.,0,1)))
         complexity[side]=values
         if c<.6 and not (fixed_width is not None and side=='left'):
-            warnings.append({'left':'左','right':'右','top':'上','bottom':'下'}[side]+'边界不确定')
-    if seed['top']<factor*2 or seed['bottom']>h-factor*2:
+            warnings.append(SIDE_LABELS[side]+'边界不确定')
+    if touching:
         warnings.append('纸边可能触及扫描画布，需检查原图是否完整')
     if fixed_width is not None:
         warnings.append('未拆书：内侧由指定宽度确定')
-    return PageAnalysis(name,w,h,edges,complexity,confidence,angles,roughness,warnings,fingerprint)
+    return PageAnalysis(name,w,h,edges,complexity,confidence,angles,roughness,warnings,fingerprint,feeder,black_backing)
 
 
 SIDE_LABELS={'left':'左','right':'右','top':'上','bottom':'下'}
-def analyze_array(gray, name='image.png', fingerprint=''):
+def analyze_array(gray, name='image.png', fingerprint='', scanner_model='', *, grayscale=True):
+    """Detect physical edges from luminance alone.
+
+    scanner_model and grayscale remain accepted for older callers. The same
+    pixels always follow the same path, regardless of the file's metadata.
+    """
     if cv2 is None:
         raise RuntimeError('自动推荐需要 OpenCV。请安装 requirements.txt 中的依赖。')
     h,w = gray.shape
@@ -388,9 +424,22 @@ def analyze_array(gray, name='image.png', fingerprint=''):
         raise ValueError('扫描图太小，无法可靠分析边界')
     factor = max(1.,w/1600)
     small = cv2.resize(gray,(round(w/factor),round(h/factor)),interpolation=cv2.INTER_AREA)
-    backing=_border_background(small)
-    if backing is not None and backing[2]>=110:
+    backing = _border_background(small)
+    refine = getattr(adapters(), 'sheet_edges', None)
+    if refine:
+        sheet = refine(gray, backing)
+        if sheet is not None:
+            traces, black_backing = sheet
+            touching = any(c == 0 for _,c,_,_ in traces.values())
+            return _page_from_traces(gray, small, traces, name, fingerprint, [],
+                                      touching=touching, feeder=True,
+                                      black_backing=black_backing)
+    if backing is not None and backing[2] >= 110:
         return _analyze_light_background(gray,small,*backing[:2],name,fingerprint)
+    return _analyze_dark_background(gray, small, factor, name, fingerprint)
+
+
+def _analyze_dark_background(gray, small, factor, name, fingerprint):
     sh,sw = small.shape
     blur = cv2.GaussianBlur(small.astype(np.float32),(9,9),0)
     strips = [blur[int(sh*.05):int(sh*.95),:max(3,sw//40)],
@@ -420,48 +469,8 @@ def analyze_array(gray, name='image.png', fingerprint=''):
     top=int(rows[0])
     bottom=int(rows[-1])
     seed={'left':left*factor,'right':(right+1)*factor,'top':top*factor,'bottom':(bottom+1)*factor}
-    # Follow coarse physical boundaries along the entire side. A fixed x/y seed
-    # only found the middle of a tilted edge and implicitly restricted rotation.
-    paper = blur > threshold
-    top_paper = paper
-    coarse = {}
-    for side in SIDES:
-        mask = top_paper if side == 'top' else paper
-        vertical = side in ('left','right')
-        axis = 1 if vertical else 0
-        valid = mask.any(axis=axis)
-        locations = np.argmax(mask,axis=axis)
-        if side in ('right','bottom'):
-            locations = mask.shape[axis]-1-np.argmax(np.flip(mask,axis=axis),axis=axis)
-        stations = np.flatnonzero(valid)
-        values = locations[valid]
-        coarse[side] = (np.column_stack((values,stations)) if vertical else
-                        np.column_stack((stations,values))) * factor
-    edges,confidence,angles,roughness,complexity={},{},{},{},{}
-    # Suppress screen dots before assessing structures near the boundary.
-    texture=cv2.GaussianBlur(small.astype(np.float32),(7,7),0)
-    gx=cv2.Sobel(texture,cv2.CV_32F,1,0,ksize=3)/8
-    gy=cv2.Sobel(texture,cv2.CV_32F,0,1,ksize=3)/8
-    gradient=np.hypot(gx,gy)
-    for side in SIDES:
-        p,c,angle,rough=_sample_edge(gray,side,seed,factor,rim,coarse[side],scan_start=scan_start)
-        edges[side]=p.tolist(); confidence[side]=c; angles[side]=angle; roughness[side]=rough
-        values=[]
-        for x,y in p/factor:
-            # Sample inside, not scanner texture or paper/background transition.
-            direction={'left':(1,0),'right':(-1,0),'top':(0,1),'bottom':(0,-1)}[side]
-            x=int(round(x+direction[0]*12)); y=int(round(y+direction[1]*12))
-            patch=gradient[max(0,y-7):min(sh,y+8),max(0,x-7):min(sw,x+8)]
-            value=float(np.percentile(patch,80)) if patch.size else 8.
-            values.append(float(np.clip(value/12.,0,1)))
-        complexity[side]=values
-    warnings=[]
-    for side in SIDES:
-        if confidence[side]<.6:
-            warnings.append(SIDE_LABELS[side]+'边界不确定')
-    if seed['top']<2 or seed['bottom']>h-2:
-        warnings.append('纸边可能触及扫描画布，需检查原图是否完整')
-    return PageAnalysis(name,w,h,edges,complexity,confidence,angles,roughness,warnings,fingerprint)
+    return _trace_mask(gray, small, blur > threshold, seed, factor, rim, name,
+                       fingerprint, scan_start=scan_start)
 
 
 def analyze_bound_array(gray, width, name='image.png', fingerprint=''):
@@ -550,6 +559,13 @@ def analyze_bound_array(gray, width, name='image.png', fingerprint=''):
                         local.roughness,warnings,fingerprint)
 
 
+def preview_depth(image):
+    """Pillow clips 16-bit gray at 255 on convert. Only reduce working copies."""
+    if image.mode.startswith('I;16'):
+        return Image.fromarray((np.asarray(image) >> 8).astype(np.uint8))
+    return image
+
+
 def analyze_page(path, cache_dir=None, cancel=None, bound_width=None, bound_side='left'):
     path=Path(path)
     stat=path.stat()
@@ -569,7 +585,7 @@ def analyze_page(path, cache_dir=None, cancel=None, bound_width=None, bound_side
         except (OSError,ValueError,TypeError,KeyError):
             pass
     with Image.open(path) as image:
-        gray=np.asarray(image.convert('L'))
+        gray=np.asarray(preview_depth(image).convert('L'))
     check_cancel(cancel)
     result=(analyze_array(gray,path.name,key) if bound_width is None else
             analyze_bound_array(gray if bound_side == 'left' else gray[:,::-1],bound_width,path.name,key))
@@ -691,7 +707,31 @@ def _edge_weights(page,first,second):
     return 1.,1.
 
 
-def _axis_best(first,second,length,policy,weights=(1.,1.)):
+def feeder_limit(depth, span):
+    """Fit the paper side of a dense trace, positive towards the page.
+
+    A few peaks in a blurred transition should not set the entire line.
+    Bound both how far the line can cross the trace and how much of the
+    trace can cross by more than a fraction of a pixel. Keep the original
+    hard limit on small images and when the 3% tail has <4 observations.
+    """
+    peak = depth.max(axis=0)
+    tolerance = np.clip(span/1800 - 1, 0, 2.5)
+    if tolerance <= 0 or len(depth)*.03 < 4:
+        return peak
+    typical, high = np.quantile(depth, [.78, .97], axis=0)
+    # A steep V in the trace is an actual notch. Keep its tip out of the
+    # crop even when it occupies less than 3% of the sampled edge.
+    tip = depth[1:-1] - np.maximum(depth[:-2],depth[2:])
+    notches = np.where(tip>2*tolerance,depth[1:-1],-np.inf).max(axis=0)
+    return np.maximum.reduce([typical, high-.65, peak-tolerance, notches])
+
+
+def _inside_limits(first, second, span):
+    return round(feeder_limit(first[0],span)), -round(feeder_limit(-second[0],span))
+
+
+def _axis_best(first,second,length,policy,weights=(1.,1.),feeder_span=None):
     a,ca,_=first; b,cb,_=second
     wa,wb=weights
     center=((float(np.median(a))+float(np.median(b))-length)/2 if wa==wb else
@@ -702,6 +742,11 @@ def _axis_best(first,second,length,policy,weights=(1.,1.)):
     low=max(low,center-600); high=min(high,center+600)
     candidates=np.linspace(low,high,min(101,max(3,int(high-low)+1)))
     clip_w,fill_w=POLICIES[policy]
+    if feeder_span:
+        start,stop=_inside_limits(first,second,feeder_span)
+        end=stop-length
+        # Include both limits even when coarse sampling skips a narrow fit.
+        candidates=np.r_[candidates,start,end]
 
     def scores(locations):
         d1=locations[:,None]-a[None,:]
@@ -713,10 +758,18 @@ def _axis_best(first,second,length,policy,weights=(1.,1.)):
                                   +fill_w*(.15+4*c)*(fill+fill**2/25),axis=1)
         # Prefer centred loss when candidates have nearly equivalent cost.
         score+=.0005*(locations-center)**2
+        if feeder_span:
+            # Even a short strip of shadow is conspicuous. Penalize its
+            # maximum depth, not just the mean cost across all stations.
+            score+=fill_w*(np.maximum(start-locations,0)**2+np.maximum(locations-end,0)**2)
+            # Share any extra trim when a narrower sheet sets the batch size.
+            score+=.06*(locations-(start+end)/2)**2
         return score
     values=scores(candidates)
     best=float(candidates[int(values.argmin())])
     fine=np.arange(round(best)-3,round(best)+4,dtype=float)
+    if feeder_span and start<=end:
+        fine=np.clip(fine,start,end)
     values=scores(fine); j=int(values.argmin())
     return int(fine[j]),float(values[j])
 
@@ -733,9 +786,9 @@ def solve_page(page,size,inner,margins=(15,0,15,25),policy='balanced',refine_ang
     for angle in angles:
         edges=prepared_edges(page,angle,inner,margins)
         x,cx=_axis_best(edges['left'],edges['right'],width,policy,
-                        _edge_weights(page,'left','right'))
+                        _edge_weights(page,'left','right'),height if page.feeder else None)
         y,cy=_axis_best(edges['top'],edges['bottom'],height,policy,
-                        _edge_weights(page,'top','bottom'))
+                        _edge_weights(page,'top','bottom'),width if page.feeder else None)
         cost=cx+cy+4*((angle-base)/.03)**2
         if best is None or cost<best[0]:
             best=(cost,x,y,angle,edges)
@@ -799,11 +852,16 @@ def solve_batch(pages, size=None, mode='alternate-right', margins=(15,0,15,25),
     sides=[inner_side(page,mode,i) for i,page in zip(indices,pages)]
     if size is None:
         dimensions=[]
+        inside_sizes=[]
         for page,side in zip(pages,sides):
             angle,_=reference_angle(page,side)
             e=prepared_edges(page,angle,side,margins)
             dimensions.append((np.median(e['right'][0])-np.median(e['left'][0]),
                                np.median(e['bottom'][0])-np.median(e['top'][0])))
+            if page.feeder:
+                l,r=_inside_limits(e['left'],e['right'],dimensions[-1][1])
+                t,b=_inside_limits(e['top'],e['bottom'],dimensions[-1][0])
+                inside_sizes.append((r-l,b-t))
         median=_robust_dimensions(pages,np.asarray(dimensions))
         # Use all pages to evaluate a bounded neighbourhood of robust dimensions.
         sizes=[]
@@ -830,6 +888,13 @@ def solve_batch(pages, size=None, mode='alternate-right', margins=(15,0,15,25),
                 if score<winner[0]:
                     winner=score,candidate
         size=winner[1]
+        if inside_sizes:
+            # The batch score discards expensive outliers. Accommodate small
+            # feed/edge differences even on those sheets, but don't let a
+            # torn sheet or a short insert shrink the entire book.
+            available=np.asarray(inside_sizes)
+            limit=np.where(available>=median-radii,available,np.inf).min(axis=0)
+            size=tuple(max(16,2*int(v//2)) for v in np.minimum(limit,size))
     plans=[]
     for i,(page,side) in enumerate(zip(pages,sides)):
         check_cancel(cancel)

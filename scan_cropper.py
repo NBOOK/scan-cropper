@@ -483,7 +483,7 @@ def transformed_crop(
     """
     shift_x, shift_y = source_shift
     if perspective is not None:
-        from scan_cropper_perspective import combined_matrix
+        from cropper.perspective import combined_matrix
 
         forward = combined_matrix(
             source.width, source.height, rotation_degrees, rotation_center, perspective

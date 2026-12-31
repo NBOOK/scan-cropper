@@ -145,7 +145,7 @@ def _recommend_fixed_width(page, inner, width):
     The outer corners stay fixed after deskew. Only the inner corners move
     vertically to intersect the fitted top/bottom edges at the requested width.
     """
-    from scan_cropper_auto import reference_angle
+    from cropper.auto import reference_angle
     outer='right' if inner=='left' else 'left'
     angle,_=reference_angle(page,inner)
     rot=rotation_matrix(angle,page.width,page.height)
@@ -183,10 +183,22 @@ def _recommend_fixed_width(page, inner, width):
 def recommend(page, inner, width=None):
     if width is not None:
         return _recommend_fixed_width(page,inner,float(width))
-    from scan_cropper_auto import reference_angle
+    from cropper.auto import reference_angle
     angle,_ = reference_angle(page,inner)
     rot = rotation_matrix(angle,page.width,page.height)
     lines = {s:_fit(project(p,rot),s in ('left','right')) for s,p in page.edges.items()}
+    # On a loose sheet the two feed edges can converge even when a torn
+    # binding provides no trustworthy slope. Use the intact long edge as
+    # the direction of the missing side. Keep the actual notches in
+    # warp_analysis for positioning the crop.
+    outer = 'right' if inner == 'left' else 'left'
+    three_edges = (page.feeder and inner in ('left','right')
+                   and page.confidence[inner] < .70
+                   and min(page.confidence[s] for s in (outer,'top','bottom')) >= .70)
+    if three_edges:
+        normal = lines[outer][0]
+        along = project(page.edges[inner],rot) @ normal
+        lines[inner] = (normal, float(np.median(along)), lines[inner][2])
     quad=[]
     for a,b in [('top','left'),('top','right'),('bottom','right'),('bottom','left')]:
         quad.append(np.linalg.solve(np.array([lines[a][0],lines[b][0]]),[lines[a][1],lines[b][1]]))
@@ -205,7 +217,7 @@ def recommend(page, inner, width=None):
     noise_h=lines['top'][2]+lines['bottom'][2]
     evidence=max(vertical_signal/max(2.,2*noise_v), horizontal_signal/max(2.,2*noise_h))
     shear_evidence,affine=_shear_candidate(lines,page.confidence,r-x,b-y,np.array([(x+r)/2,(y+b)/2]))
-    reliable= min(page.confidence.values()) >= .70
+    reliable= three_edges or min(page.confidence.values()) >= .70
     partial=not reliable and shear_evidence>=1
     if partial:
         # Only remove the skew supported by the three strong edges. Do not
@@ -222,7 +234,8 @@ def recommend(page, inner, width=None):
     elif evidence < 1 or shift < 2:
         reason='梯形／斜切趋势不显著或与纸边弯曲相近，未自动开启'
     else:
-        kind='斜切校正（依据三条可靠纸边）' if partial else '梯形／斜切校正'
+        kind=('梯形校正（依据上下和外侧纸边）' if three_edges else
+              '斜切校正（依据三条可靠纸边）' if partial else '梯形／斜切校正')
         reason=f'已推荐{kind}；角点最大补正 {shift:.1f} px'
         state['enabled']=True
     state['reason']=reason
@@ -241,7 +254,93 @@ def warp_analysis(page, state):
         k = -line[1] if s in ('left','right') else -line[0]
         angles[s]=math.degrees(math.atan(k if s in ('left','right') else -k))
         roughness[s]=error
+    if page.feeder and state.get('fitted_sheet'):
+        # The target already includes the final deskew. Refitting the
+        # bowed interior samples would undo the fitted crop angle.
+        dx,dy = np.subtract(state['target'][1], state['target'][0])
+        angles = dict.fromkeys(edges, -math.degrees(math.atan2(dy,dx)))
     return replace(page,edges=edges,angles=angles,roughness=roughness)
+
+
+def _sheet_quad(edges):
+    """Fit four lines to the paper in deskewed coordinates.
+
+    A notch near one corner need not cost the same strip at the opposite
+    corner. Minimize loss at the midpoint, with a slight preference for
+    the original direction when several lines touch the same point.
+    """
+    from cropper.auto import feeder_limit
+    lines = {}
+    for side,points in edges.items():
+        axis = int(side in ('top','bottom'))
+        sign = 1 if side in ('top','left') else -1
+        along = points[:,1-axis]
+        center = (along.min()+along.max())/2
+        slopes = np.linspace(-.005,.005,121)
+        depth = sign*points[:,axis,None] - (along-center)[:,None]*slopes
+        span = np.ptp(along)
+        offsets = feeder_limit(depth,span)
+        # Prefer a brief crossing at one peak to a long strip of backing.
+        outside = np.maximum(depth-offsets,0).mean(axis=0)
+        best = np.argmin(offsets + .10*span*np.abs(slopes) + 3*outside)
+        slope = sign*slopes[best]
+        normal = [1.,-slope] if axis == 0 else [-slope,1.]
+        lines[side] = normal, sign*offsets[best]-slope*center
+    quad = []
+    for a,b in [('top','left'),('top','right'),('bottom','right'),('bottom','left')]:
+        quad.append(np.linalg.solve([lines[a][0],lines[b][0]],[lines[a][1],lines[b][1]]))
+    return validate_quad(quad)
+
+
+def fit_feeder_targets(pages, states, sides, size=None):
+    """Map each sheet's usable rectangle to the common output in one warp.
+
+    Only for a fresh automatic crop with perspective enabled. A deep tear
+    may shorten one sheet, but shouldn't move the crop on any other sheet.
+    Leave manual corrections and large size changes alone.
+    """
+    from cropper.auto import reference_angle
+    # Preserve the narrow dark margin workflow: landscape covers keep
+    # their own analysis while the majority of sheets are fitted together.
+    sheets = [(p,s,i) for p,s,i in zip(pages,states,sides) if p.black_backing]
+    if len(pages)/2 < len(sheets) < len(pages) and all(
+            p.black_backing or p.width > p.height for p in pages):
+        pages, states, sides = zip(*sheets)
+    if not pages or not all(p.feeder and s and s.get('automatic')
+                            for p,s in zip(pages,states)):
+        return size
+    frames = []
+    for page,state,side in zip(pages,states,sides):
+        warped = warp_analysis(page,state)
+        angle,_ = reference_angle(warped,side)
+        rot = rotation_matrix(angle,page.width,page.height)
+        edges = {s: project(p,rot) for s,p in warped.edges.items()}
+        quad = _sheet_quad(edges)
+        span = (quad[[1,2,2,3]]-quad[[0,3,1,0]])
+        dimensions = np.array([span[:2,0].mean(),span[2:,1].mean()])
+        frames.append((rot,quad,dimensions))
+    if size is None:
+        typical = np.median([dims for _,_,dims in frames],axis=0)
+        size = tuple(2*round(float(v)/2) for v in typical)
+    if min(size)<16:
+        return None
+    for state,(rot,quad,dimensions) in zip(states,frames):
+        # Permit only small feed / trim differences, not a different format.
+        if np.max(np.abs(dimensions/size-1))>.015:
+            continue
+        origin = np.round(quad.mean(axis=0)-np.asarray(size)/2)
+        corners = np.array([[0,0],[1,0],[1,1],[0,1]])
+        h = state_matrix(state)
+        forward = rot if h is None else rot@h
+        source = project(quad,np.linalg.inv(forward))
+        target = project(origin+corners*size,np.linalg.inv(rot))
+        # An already straight sheet may still need a small scale adjustment.
+        if not state['enabled'] and np.max(np.abs(source-target))<.5:
+            continue
+        reason = state['reason']+'。' if state['enabled'] else ''
+        state.update(source=source.tolist(),target=target.tolist(),enabled=True,fitted_sheet=True,
+                     recommended_enabled=True,reason=reason+'按本页纸边取图，统一到整批尺寸')
+    return size
 
 
 def combined_matrix(width,height,angle,center=None,perspective=None):

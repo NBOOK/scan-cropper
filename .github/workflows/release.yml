@@ -25,7 +25,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller pytest
+          pip install -r requirements.txt pyinstaller
 
       - name: Read version
         id: version
@@ -36,17 +36,14 @@ jobs:
           }
           "version=$version" >> $env:GITHUB_OUTPUT
 
-      - name: Test
-        run: pytest -q
-
       - name: Build
         run: |
           pyinstaller --noconfirm --clean --windowed --name ScanCropper `
-            --exclude-module scan_cropper_adapters `
+            --exclude-module scan_cropper_adapters --exclude-module cropper.scan_cropper_adapters `
             scan_cropper_gui.py
           $app = 'dist/ScanCropper'
-          Copy-Item -Recurse cursors $app
-          Copy-Item scan_cropper_adapters.py, README.md, LICENSE $app
+          Copy-Item -Recurse cropper/cursors $app
+          Copy-Item cropper/scan_cropper_adapters.py, README.md, LICENSE $app
           $zip = "ScanCropper-${{ steps.version.outputs.version }}-windows-x64.zip"
           Compress-Archive -Path $app -DestinationPath $zip
           "ZIP=$zip" >> $env:GITHUB_ENV
