@@ -132,7 +132,7 @@ from cropper.auto import (
 )
 
 from cropper import crashlog
-from cropper.updates import UpdateMenu
+from cropper.updates import UpdateMenu, update_folder
 from cropper import cursor_theme as cursors
 from cropper.perspective import (
     fit_feeder_targets,
@@ -2702,13 +2702,7 @@ class CropperWindow(QMainWindow):
         if not payload:
             self._mark_recovery_clean()
             return
-        document = {
-            "format": "scan-cropper-recovery",
-            "version": 1,
-            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "clean_exit": clean_exit,
-            "batch": payload,
-        }
+        document = self.recovery_document(payload, clean_exit)
 
         def write() -> None:
             try:
@@ -2726,6 +2720,37 @@ class CropperWindow(QMainWindow):
                 self.recovery_future.result()
             except Exception:
                 pass
+
+    @staticmethod
+    def recovery_document(payload: dict, clean_exit: bool) -> dict:
+        return {
+            "format": "scan-cropper-recovery",
+            "version": 1,
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "clean_exit": clean_exit,
+            "batch": payload,
+        }
+
+    def update_restart_blocked(self) -> bool:
+        return (
+            not self.recovery_enabled or self.smart_timer.isActive()
+            or self.smart_worker is not None or self.page_reanalysis_worker is not None
+            or self.channel_shift_worker is not None or self.active_worker is not None
+            or self.import_boundary_worker is not None or self.corner_live is not None
+            or self.level_mode_active or self.edge_sweep is not None
+        )
+
+    def save_for_update(self) -> bool:
+        """Unlike a periodic autosave, a failed save must stop the restart."""
+        if not self.save_user_settings():
+            raise OSError("无法保存设置，已取消更新")
+        if not self.detections:
+            return False
+        if self.recovery_future is not None:
+            self.recovery_future.result()
+        document = self.recovery_document(self.batch_config_payload(), clean_exit=False)
+        write_json_atomic(recovery_path(), document, indent=None)
+        return True
 
     def _mark_recovery_clean(self) -> None:
         """Record a normal exit in the existing recovery file."""
@@ -2959,8 +2984,10 @@ class CropperWindow(QMainWindow):
         }
         try:
             write_json_atomic(application_settings_path(), payload)
+            return True
         except OSError as exc:
             self.status_label.setText(f"设置保存失败：{exc}")
+            return False
 
     def _build_ui(self) -> None:
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -6016,6 +6043,9 @@ class CropperWindow(QMainWindow):
         self.status_label.setText("扫边完成；松开按键恢复原视角")
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() in (QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress,
+                            QEvent.Type.Wheel, QEvent.Type.TouchBegin) and hasattr(self, "updates"):
+            self.updates.activity()
         # Modal dialogs handle their own navigation and confirmation keys.
         if event.type() in (
             QEvent.Type.ShortcutOverride,
@@ -7000,6 +7030,25 @@ def main() -> int:
     window.show()
 
     def startup():
+        job = os.environ.pop("SCAN_CROPPER_UPDATE", "")
+        resume = os.environ.pop("SCAN_CROPPER_RESUME", "") == "1"
+        rollback = os.environ.pop("SCAN_CROPPER_ROLLBACK", "") == "1"
+        if window.updates.packaged and re.fullmatch("job-[0-9a-f]{32}", job):
+            work = update_folder() / job
+            if work.is_dir():
+                (work / "started").touch()
+            window.recovery_enabled = True
+            if resume:
+                document = window.read_recovery()
+                if document:
+                    window.load_batch_config(document["batch"], "重启后已恢复当前批次", "恢复失败")
+                else:
+                    QMessageBox.warning(window, "恢复失败", "找不到重启前保存的批次。")
+            if rollback:
+                QMessageBox.warning(window, "更新失败", "已恢复旧版，可稍后从帮助菜单重试。")
+            else:
+                window.status_label.setText(f"已更新到 v{__version__}")
+            return  # Avoid retrying an unsuccessful update in a restart loop.
         window.offer_session_recovery()
         if window.isVisible():
             window.updates.on_startup()

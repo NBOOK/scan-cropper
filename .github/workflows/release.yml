@@ -42,6 +42,9 @@ jobs:
             --exclude-module scan_cropper_adapters --exclude-module cropper.scan_cropper_adapters `
             scan_cropper_gui.py
           $app = 'dist/ScanCropper'
+          pyinstaller --noconfirm --onefile --console --name ScanCropperUpdater cropper/installer.py
+          if ($LASTEXITCODE -ne 0) { throw "Updater build failed" }
+          Copy-Item dist/ScanCropperUpdater.exe "$app/_internal/"
           Copy-Item -Recurse cropper/cursors $app
           Copy-Item cropper/scan_cropper_adapters.py, README.md, LICENSE $app
           $zip = "ScanCropper-${{ steps.version.outputs.version }}-windows-x64.zip"
